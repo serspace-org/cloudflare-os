@@ -13,7 +13,7 @@ import {
   makeUserStorage, type BlueprintUserRecord, type CloudflareBilling, type ConnectedAccountRecord,
   type GadgetRecord, type PendingConnectFlow, type PendingDeviceHandoffRecord,
   type PendingHandoffRecord, type UserAiModelRecord, type UserStorage, type WorkspaceOutputEntry,
-  type ChatReadCursor,
+  type ChatReadCursor, type UserModelEntitlement,
 } from "./storage-schema/user-storage.js";
 import { chatKey, chatKeyPrefix } from "./storage-schema/overseer-storage.js";
 import { recordAnalytics } from "./analytics";
@@ -1742,6 +1742,32 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     this.storage.cloudflareBilling.put(record);
   }
 
+  /** Read the deployment-admin-assigned model allowlist and daily quota. */
+  getModelEntitlement(): UserModelEntitlement | null {
+    return this.storage.modelEntitlement.get();
+  }
+
+  /** Persist an admin-assigned model allowlist and daily quota. */
+  setModelEntitlement(entitlement: UserModelEntitlement | null): void {
+    if (entitlement !== null) {
+      if (!Array.isArray(entitlement.allowedModelIds) || entitlement.allowedModelIds.length > 500 ||
+          entitlement.allowedModelIds.some(id => typeof id !== "string" || id.length === 0 || id.length > 200) ||
+          new Set(entitlement.allowedModelIds).size !== entitlement.allowedModelIds.length) {
+        throw new TypeError("Invalid allowed model IDs.");
+      }
+      if (!Number.isSafeInteger(entitlement.dailyCallLimit) || entitlement.dailyCallLimit < 0 ||
+          entitlement.dailyCallLimit > 1_000_000) {
+        throw new TypeError("Daily call limit must be a whole number from 0 to 1,000,000.");
+      }
+      this.storage.modelEntitlement.put({
+        allowedModelIds: [...entitlement.allowedModelIds],
+        dailyCallLimit: entitlement.dailyCallLimit,
+      });
+    } else {
+      this.storage.modelEntitlement.put(null);
+    }
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Free-tier daily LLM-call counter (folded in from the former standalone RateLimitDO). Only used
   // when ENABLE_CLOUDFLARE_LIMITS is on. Single-threaded DO execution makes the read-modify-write
@@ -1781,6 +1807,12 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   /** DO NOT MAKE PUBLIC -- returns API keys. Pure read: call sites replay it across DO resets
    * via retryOnDoReset, so it must stay free of writes and side effects. */
   async getChatContext(modelId: string | null): Promise<UserChatContext> {
+    if (modelId !== null) {
+      let entitlement = this.storage.modelEntitlement.get();
+      if (entitlement && !entitlement.allowedModelIds.includes(modelId)) {
+        throw new Error("This model is not enabled for your account.");
+      }
+    }
     let models = await getGatewayModels(this.env);
     let result: UserChatContext = {
       profile: this.storage.profile.get()

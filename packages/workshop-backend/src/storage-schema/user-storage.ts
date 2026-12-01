@@ -255,6 +255,13 @@ type OutputRecord = WorkspaceOutputEntry & {
  * cached credit balance. The OAuth tokens themselves live in the connected Cloudflare *gatekeeper*
  * account (vendorId "cloudflare"); billing reads a usable token from there via getUsableAccessToken.
  */
+export type UserModelEntitlement = {
+  /** Model IDs the deployment admin has approved for this account. */
+  allowedModelIds: string[];
+  /** Maximum model requests per UTC day. */
+  dailyCallLimit: number;
+};
+
 export type CloudflareBilling = {
   /** Selected account, once chosen (auto-selected when the grant sees exactly one). */
   accountId?: string;
@@ -383,6 +390,9 @@ export function makeUserStorage(storage: DurableObjectStorage) {
 
       // What the user last chose in the app (see AuthenticatedApi.subscribeToPreferences()).
       preferences: <UserPreferences>{},
+
+      // Admin-assigned model allowlist and daily quota. Absent for legacy accounts until assigned.
+      modelEntitlement: <UserModelEntitlement | null>null,
 
       // Per-user free-tier daily LLM-call counter (only used when ENABLE_CLOUDFLARE_LIMITS is on).
       // Stores the current UTC day and the calls made that day; a stale `day` implicitly resets the
