@@ -250,11 +250,7 @@ type OutputRecord = WorkspaceOutputEntry & {
   workspaceId: string;
 };
 
-/**
- * AI Gateway billing state for the optional top-up flow: which Cloudflare account to bill and a
- * cached credit balance. The OAuth tokens themselves live in the connected Cloudflare *gatekeeper*
- * account (vendorId "cloudflare"); billing reads a usable token from there via getUsableAccessToken.
- */
+/** Per-account model policy; distinct from the optional Cloudflare free-tier billing state. */
 export type UserModelEntitlement = {
   /** Model IDs the deployment admin has approved for this account. */
   allowedModelIds: string[];
@@ -262,6 +258,10 @@ export type UserModelEntitlement = {
   dailyCallLimit: number;
 };
 
+/**
+ * AI Gateway billing state for the optional top-up flow. OAuth tokens live in the connected
+ * Cloudflare gatekeeper account; billing reads a usable token via getUsableAccessToken.
+ */
 export type CloudflareBilling = {
   /** Selected account, once chosen (auto-selected when the grant sees exactly one). */
   accountId?: string;

@@ -38,6 +38,7 @@ import { DIRECTORY_ACTIVITY_INTERVAL_MS, type UserDirectoryActivity } from "./us
 import type { AdminViewTerms } from "./admin-access.js";
 import { openAdminUserView } from "./admin-user-view.js";
 import { UserSubscriptions } from "./user-subscriptions.js";
+import { sanitizeModelEntitlement } from "./model-entitlement.js";
 
 const logger = createWorkshopLogger("workshop.user");
 
@@ -1749,23 +1750,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
 
   /** Persist an admin-assigned model allowlist and daily quota. */
   setModelEntitlement(entitlement: UserModelEntitlement | null): void {
-    if (entitlement !== null) {
-      if (!Array.isArray(entitlement.allowedModelIds) || entitlement.allowedModelIds.length > 500 ||
-          entitlement.allowedModelIds.some(id => typeof id !== "string" || id.length === 0 || id.length > 200) ||
-          new Set(entitlement.allowedModelIds).size !== entitlement.allowedModelIds.length) {
-        throw new TypeError("Invalid allowed model IDs.");
-      }
-      if (!Number.isSafeInteger(entitlement.dailyCallLimit) || entitlement.dailyCallLimit < 0 ||
-          entitlement.dailyCallLimit > 1_000_000) {
-        throw new TypeError("Daily call limit must be a whole number from 0 to 1,000,000.");
-      }
-      this.storage.modelEntitlement.put({
-        allowedModelIds: [...entitlement.allowedModelIds],
-        dailyCallLimit: entitlement.dailyCallLimit,
-      });
-    } else {
-      this.storage.modelEntitlement.put(null);
-    }
+    this.storage.modelEntitlement.put(sanitizeModelEntitlement(entitlement));
   }
 
   // ---------------------------------------------------------------------------------------------
