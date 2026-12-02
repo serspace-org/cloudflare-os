@@ -253,6 +253,19 @@ type OutputRecord = WorkspaceOutputEntry & {
   workspaceId: string;
 };
 
+/** Per-account model policy; distinct from the optional Cloudflare free-tier billing state. */
+export type { UserModelEntitlement } from "@gadgets/workshop-shared/api";
+
+/** What an account's model requests have come to, as the user record keeps the running total. */
+export type UserModelUsageTotals = {
+  spendUsd: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  requests: number;
+};
+import type { UserModelEntitlement } from "@gadgets/workshop-shared/api";
+
 /**
  * Exponentially decayed visit frequency for one workspace or library output, keyed by
  * `visitTargetKey()` in `UserStorage.visitScores` (see `src/frecency.ts`).
@@ -400,6 +413,17 @@ export function makeUserStorage(storage: DurableObjectStorage) {
 
       // Exponentially decayed visit scores per workspace/output (see src/frecency.ts).
       visitScores: <Record<string, VisitScoreEntry>>{},
+
+      // Admin-assigned model allowlist and daily quota. Absent for legacy accounts until assigned.
+      modelEntitlement: <UserModelEntitlement | null>null,
+      entitlementUsage: <{ day: string; count: number } | null>null,
+      // What this account's model requests have come to over its whole life: estimated dollars,
+      // the tokens behind them, and how many requests there were. A running total with no reset --
+      // an admin raises the allowance rather than clearing the spend -- so it stays an answer to
+      // "what has this account cost us", and the profile page shows the account its own copy.
+      modelUsage: <UserModelUsageTotals>{
+        spendUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, requests: 0,
+      },
 
       // Per-user free-tier daily LLM-call counter (only used when ENABLE_CLOUDFLARE_LIMITS is on).
       // Stores the current UTC day and the calls made that day; a stale `day` implicitly resets the

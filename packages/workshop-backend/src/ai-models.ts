@@ -1248,6 +1248,11 @@ export function getDecisionModel(env: Cloudflare.Env, config: AiModelConfig,
 // =======================================================================================
 
 export type AiModelGatekeeperProps = {
+  /** The account whose per-user model quota the binding's calls consume, and the model id they
+   * are checked against. Absent on bindings minted before per-user entitlements, which fall back
+   * to the creating account and a config match (see startSession). */
+  entitlementUserId?: string,
+  entitlementModelId?: string,
   displayName: string,
   config: AiModelConfig,
   initiator: AiChatAuthorInfo,
@@ -1316,7 +1321,17 @@ export class LanguageModelGatekeeper
     let model = getModel(this.env, config, this.ctx.props.initiator, {
       metadata: this.ctx.props.metadata,
     });
-    return new LanguageModelBindingImpl(model);
+    // Every call the binding makes consumes one unit of its owner's per-user model quota, and
+    // re-checks that the deployment still offers the model. Bindings minted before per-user
+    // entitlements carry no ids; they keep working, charged to the account that created them
+    // (the initiator) and matched by config rather than by model id.
+    const props = this.ctx.props;
+    const user = this.ctx.exports.UserDurableObject.getByName(
+        props.entitlementUserId ?? props.initiator.id);
+    return new LanguageModelBindingImpl(model, async () => {
+      await bindingConfig(this.env, props);
+      await user.consumeModelRequest(config, props.entitlementModelId);
+    });
   }
 
   applyAction(action: number): Promise<void> {
@@ -1342,7 +1357,7 @@ export class LanguageModelGatekeeper
 
 @validateRpc()
 class LanguageModelBindingImpl extends RpcTarget implements LanguageModelBinding {
-  constructor(private model: ModelHandle) {
+  constructor(private model: ModelHandle, private consume: () => Promise<void>) {
     super();
   }
 
@@ -1351,6 +1366,7 @@ class LanguageModelBindingImpl extends RpcTarget implements LanguageModelBinding
     //   but you might want the audit logs?
     // TODO: Account LLM costs back to the calling gadget.
     // A gadget may call its binding many times with the same system prompt.
+    await this.consume();
     return await completeText(this.model, {
       prompt: options.prompt,
       systemPrompt: options.systemPrompt,
@@ -1388,8 +1404,17 @@ export class DecisionModelGatekeeper
     let maxImages = (CLOUDFLARE_WORKERS_AI_CLASSIFIER_MODELS as
         Record<string, ClassifierModel<ClassifierApi>>)[config.model]
         ?.inputLimits?.images?.maxPerRequest;
-    return new DecisionModelBindingImpl(
-        getDecisionModel(this.env, config, initiator, metadata), maxImages);
+    // As the language binding: every decide() consumes one unit of its owner's quota, re-checking
+    // that the deployment still offers the model. A binding minted before per-user entitlements
+    // falls back to the account that created it and matches by config rather than by model id.
+    const props = this.ctx.props;
+    const user = this.ctx.exports.UserDurableObject.getByName(
+        props.entitlementUserId ?? props.initiator.id);
+    const model = getDecisionModel(this.env, config, initiator, metadata);
+    return new DecisionModelBindingImpl(model, async () => {
+      await bindingConfig(this.env, props);
+      await user.consumeModelRequest(config, props.entitlementModelId);
+    }, maxImages);
   }
 
   applyAction(action: number): Promise<void> {
@@ -1464,7 +1489,8 @@ function buildDecisionContext(
 
 @validateRpc()
 class DecisionModelBindingImpl extends RpcTarget implements DecisionModelBinding {
-  constructor(private model: DecisionModel, private maxImages?: number) {
+  constructor(private model: DecisionModel, private consume: () => Promise<void>,
+      private maxImages?: number) {
     super();
   }
 
@@ -1475,6 +1501,7 @@ class DecisionModelBindingImpl extends RpcTarget implements DecisionModelBinding
   }
 
   async #classify(context: ClassifierContext): Promise<Record<string, DecisionAnswer>> {
+    await this.consume();
     let result = await this.model(context);
     // pi reports a failure in the result; gadget code expects a rejection, as completeText()
     // gives the LLM binding.
