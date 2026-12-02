@@ -11,7 +11,7 @@ import SiteLogo from './components/SiteLogo'
 import { useDocumentTitle } from './useDocumentTitle'
 import AdminFormatsPanel from './components/format/AdminFormatsPanel'
 import { AdminModelsPanel } from './features/ai-models/AdminModelsPanel'
-import { AdminEntitlementsPanel } from './features/user-management/AdminEntitlementsPanel'
+import { AdminUsersPanel } from './features/user-management/AdminUsersPanel'
 import { AdminUpdatesPanel } from './features/deployment-updates/AdminUpdatesPanel'
 import { AdminAuditPanel } from './features/admin-audit/AdminAuditPanel'
 import { auditSettingsOf, type AuditSettings } from './features/admin-audit/auditSettings'
@@ -647,7 +647,7 @@ export default function AdminPage() {
 
       {/* Per-user model access */}
       {activeTab === 'users' && (
-        <AdminEntitlementsPanel admin={admin.api} gatewayModels={gatewayModels} />
+        <AdminUsersPanel admin={admin.api} />
       )}
 
       {/* Site name */}

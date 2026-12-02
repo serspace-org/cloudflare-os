@@ -1531,35 +1531,53 @@ export class AdminApiImpl extends RpcTarget implements AdminApi {
     // Built field by field, so that nothing else the client sent reaches the directory.
     let { users, nextCursor } = await this.directories.getByName("").listUsers(
         { query: options.query, cursor: options.cursor, limit });
-    let page = users.map(user => ({ ...user, isAdmin: isDeploymentAdmin(this.env, user.id) }));
+    let page = users.map(user => ({
+      ...user,
+      isAdmin: isDeploymentAdmin(this.env, user.id),
+      token: this.users.idFromName(user.id).toString(),
+    }));
     return nextCursor === undefined ? { users: page } : { users: page, nextCursor };
   }
 
-  async getUserModelEntitlement(userId: string): Promise<AdminUserEntitlementView> {
+  // The account a token names, or a "userNotFound" refusal. Reaching it by id creates none: the
+  // view is only returned for an account that exists, and a token is only ever minted from one.
+  #userByToken(token: string): DurableObjectStub<UserDurableObject> {
     if (!isDeploymentAdmin(this.env, this.adminUserId)) {
       throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.notAdmin);
     }
-    const user = this.users.getByName(userId);
-    if (!userId || !await user.whoamiIfExists()) {
+    try {
+      return this.users.get(this.users.idFromString(token));
+    } catch {
+      // Not a Durable Object id at all: the same answer as a well-formed one that names nobody,
+      // so a caller cannot tell the two apart by probing.
       throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.userNotFound);
     }
+  }
+
+  async getUserModelEntitlement(token: string): Promise<AdminUserEntitlementView> {
+    const user = this.#userByToken(token);
+    const profile = await user.whoamiIfExists();
+    if (!profile) throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.userNotFound);
     // The account's own added models are deliberately not read here: those ids and names are the
     // user's text, and reporting them is the audited AdminUserView.listModels()'s job, under
     // inspectUser()'s reason and access level. The editor offers the deployment's own catalog
     // instead (AdminSettingsView.gatewayModels), and assignModelEntitlement() still refuses an id
     // the account cannot run.
     return {
+      user: {
+        id: profile.id,
+        name: profile.name,
+        isAdmin: isDeploymentAdmin(this.env, profile.id),
+        token,
+      },
       policy: await user.getModelEntitlement(),
       usage: await user.getModelEntitlementUsage(),
     };
   }
 
-  async setUserModelEntitlement(userId: string, policy: UserModelEntitlement | null): Promise<void> {
-    if (!isDeploymentAdmin(this.env, this.adminUserId)) {
-      throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.notAdmin);
-    }
-    if (!userId) throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.userNotFound);
-    await this.users.getByName(userId).assignModelEntitlement(policy, this.#actor("setUserModelEntitlement"));
+  async setUserModelEntitlement(token: string, policy: UserModelEntitlement | null): Promise<void> {
+    await this.#userByToken(token)
+        .assignModelEntitlement(policy, this.#actor("setUserModelEntitlement"));
   }
 
   async listWorkspaces(options: AdminWorkspaceQuery = {}): Promise<AdminWorkspacePage> {

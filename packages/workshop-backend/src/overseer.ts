@@ -11155,6 +11155,17 @@ class OverseerImpl implements AgentHooks {
     meta.lastActive = this.getChatTimestamp();
     this.storage.chatMeta.put(meta);
 
+    // The tokens behind the request, against the owner's running totals. Recorded here rather
+    // than beside the cost because the two are known at different moments: tokens now, exactly,
+    // and the cost sometimes later from an AI Gateway log (see #addRequestCost).
+    if (usage !== undefined) {
+      let { input, output, cacheRead } = usage.reported;
+      this.#accountingOwner()?.recordModelTokens({ input, output, cacheRead })
+          .catch((err: unknown) => this.logger.warn("failed to record a request's tokens", {
+            event: "user.entitlement.tokens.failed", error: err,
+          }));
+    }
+
     this.#addRequestCost(chatId, usage?.reported, aiGatewayLogId, aiGatewayLogRoute, true);
   }
 
@@ -11177,6 +11188,19 @@ class OverseerImpl implements AgentHooks {
 
   getChatModelData(chatId: number, sequence: number): StoredAssistantMessage | undefined {
     return this.storage.chatModelData.get(chatKey(chatId, sequence))?.message;
+  }
+
+  // The owner's account, for the running usage totals, or undefined when there is none to charge:
+  // a workspace being deleted has no owner, and one whose stored owner id is not a Durable Object
+  // id has nothing to resolve. Usage accounting must never be the thing that ends a turn, so an
+  // unusable id is skipped rather than thrown -- the figures it feeds are best-effort either way.
+  #accountingOwner(): DurableObjectStub<UserDurableObject> | undefined {
+    if (!this.ownerId) return undefined;
+    try {
+      return this.users.get(this.users.idFromString(this.ownerId));
+    } catch {
+      return undefined;
+    }
   }
 
   // Adds an inference cost (in dollars) to a chat's running total and the workspace-wide total.
@@ -11203,12 +11227,10 @@ class OverseerImpl implements AgentHooks {
     // measured by the same best-effort accounting the UI shows rather than a second estimate.
     // Fire-and-forget, as the cost itself is: a lost update under-counts a guard rail, while
     // awaiting here would put a cross-object call on the path that records a turn's result.
-    if (this.ownerId) {
-      this.users.get(this.users.idFromString(this.ownerId)).recordModelSpend(cost)
-          .catch((err: unknown) => this.logger.warn("failed to charge a model request to its owner", {
-            event: "user.entitlement.spend.failed", error: err,
-          }));
-    }
+    this.#accountingOwner()?.recordModelSpend(cost)
+        .catch((err: unknown) => this.logger.warn("failed to charge a model request to its owner", {
+          event: "user.entitlement.spend.failed", error: err,
+        }));
   }
 
   // Fetches an AI Gateway log entry and adds the cost to the given chat ID's cost indicator.

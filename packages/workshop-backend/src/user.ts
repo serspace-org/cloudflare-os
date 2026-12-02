@@ -1790,14 +1790,19 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     const stored = this.storage.entitlementUsage.get();
     const used = stored?.day === utcDayKey() ? stored.count : 0;
     const limit = policy?.dailyCallLimit ?? null;
-    const spentUsd = this.storage.entitlementSpendUsd.get();
+    const totals = this.storage.modelUsage.get();
     const spendLimitUsd = policy?.spendLimitUsd ?? null;
     return {
       used, limit, remaining: limit === null ? null : Math.max(0, limit - used),
       resetAt: nextUtcMidnightIso(),
-      spentUsd,
+      spentUsd: totals.spendUsd,
       spendLimitUsd,
-      remainingUsd: spendLimitUsd === null ? null : Math.max(0, spendLimitUsd - spentUsd),
+      remainingUsd:
+          spendLimitUsd === null ? null : Math.max(0, spendLimitUsd - totals.spendUsd),
+      inputTokens: totals.inputTokens,
+      outputTokens: totals.outputTokens,
+      cacheReadTokens: totals.cacheReadTokens,
+      requests: totals.requests,
     };
   }
 
@@ -1810,7 +1815,27 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    */
   recordModelSpend(usd: number): void {
     if (!Number.isFinite(usd) || usd <= 0) return;
-    this.storage.entitlementSpendUsd.put(this.storage.entitlementSpendUsd.get() + usd);
+    const totals = this.storage.modelUsage.get();
+    this.storage.modelUsage.put({ ...totals, spendUsd: totals.spendUsd + usd });
+  }
+
+  /**
+   * Internal only: add one model request's token counts to the account's running totals. Separate
+   * from recordModelSpend() because the two are known at different moments -- tokens the instant a
+   * request answers, its cost sometimes later, from an AI Gateway log. Best-effort for the same
+   * reasons, so it never throws: a caller recording usage has already incurred it.
+   */
+  recordModelTokens(tokens: { input: number, output: number, cacheRead: number }): void {
+    const whole = (value: number) =>
+        Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
+    const totals = this.storage.modelUsage.get();
+    this.storage.modelUsage.put({
+      ...totals,
+      inputTokens: totals.inputTokens + whole(tokens.input),
+      outputTokens: totals.outputTokens + whole(tokens.output),
+      cacheReadTokens: totals.cacheReadTokens + whole(tokens.cacheRead),
+      requests: totals.requests + 1,
+    });
   }
 
   /**

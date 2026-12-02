@@ -308,8 +308,11 @@ describe("the spending allowance", () => {
 
       await user.consumeModelRequest(MODEL_CONFIG, "approved-model");
       user.recordModelSpend(0.4);
-      expect(user.getModelEntitlementUsage())
-          .toMatchObject({ spentUsd: 0.4, spendLimitUsd: 1, remainingUsd: 0.6 });
+      user.recordModelTokens({ input: 1200, output: 300, cacheRead: 900 });
+      expect(user.getModelEntitlementUsage()).toMatchObject({
+        spentUsd: 0.4, spendLimitUsd: 1, remainingUsd: 0.6,
+        inputTokens: 1200, outputTokens: 300, cacheReadTokens: 900, requests: 1,
+      });
 
       // Still inside the allowance, so the next request starts.
       await user.consumeModelRequest(MODEL_CONFIG, "approved-model");
@@ -345,6 +348,26 @@ describe("the spending allowance", () => {
       const before = user.getModelEntitlementUsage().spentUsd;
       for (const bad of [0, -5, Number.NaN, Infinity]) user.recordModelSpend(bad);
       expect(user.getModelEntitlementUsage().spentUsd).toBe(before);
+    });
+  });
+});
+
+describe("token totals", () => {
+  it("counts each request's tokens, and ignores figures that are not counts", async () => {
+    const stub = env.TEST_USER.getByName(`entitlement-tokens-${crypto.randomUUID()}`);
+    await inEntitled(stub, async user => {
+      user.recordModelTokens({ input: 10, output: 5, cacheRead: 4 });
+      user.recordModelTokens({ input: 1.6, output: 0, cacheRead: -3 });
+      // Rounded, never negative, and every call is one request however it was reported.
+      expect(user.getModelEntitlementUsage()).toMatchObject({
+        inputTokens: 12, outputTokens: 5, cacheReadTokens: 4, requests: 2,
+      });
+
+      for (const bad of [Number.NaN, Infinity]) {
+        user.recordModelTokens({ input: bad, output: bad, cacheRead: bad });
+      }
+      expect(user.getModelEntitlementUsage())
+          .toMatchObject({ inputTokens: 12, outputTokens: 5, requests: 4 });
     });
   });
 });

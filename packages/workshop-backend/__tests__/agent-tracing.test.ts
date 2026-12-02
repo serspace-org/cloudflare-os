@@ -26,6 +26,7 @@ interface OverseerInternals {
       getCloudflareGatekeeperAccount(): Promise<null>;
       consumeDailyLlmCall(): Promise<{ withinLimits: boolean }>;
       consumeModelRequest(config: AiModelConfig, modelId?: string): Promise<void>;
+      recordModelTokens(tokens: { input: number, output: number, cacheRead: number }): Promise<void>;
       whoami(): Promise<AiChatAuthorInfo>;
       messageArrived(): Promise<void>;
     };
@@ -202,6 +203,9 @@ function startTurn(responses: (() => Response)[], {
         getCloudflareGatekeeperAccount: async () => null,
         consumeDailyLlmCall: async () => ({ withinLimits: false }),
         consumeModelRequest: async () => {},
+        // Every turn result records its tokens against the owner; this suite counts spans and
+        // notifications, so the figures go nowhere.
+        recordModelTokens: async () => {},
         whoami: async () => OWNER,
         messageArrived: async () => {},
       }),

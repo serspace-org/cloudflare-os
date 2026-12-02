@@ -12,7 +12,11 @@ The Admin area's **Users** tab (`/admin?tab=users`) assigns each existing accoun
 
 - an allowlist of model IDs, chosen from the models that account can run: the deployment's enabled catalog plus the account's own added models where the deployment allows user-added models;
 - a maximum number of model requests per UTC day, 0 to 1,000,000;
-- current daily usage, with the UTC-midnight reset time.
+- a lifetime spending allowance in US dollars, which does not reset: an admin raises it when the account needs more.
+
+Beside them it shows what the account has used: requests today against the cap, dollars against the allowance, and the lifetime token counts in, out and served from cache. The account reads the same figures on its own profile page (`AuthenticatedApi.getOwnModelUsage()`), so it can see why it stopped without asking.
+
+Two things are true of the money and are said wherever it is shown. A request's cost is only known once it answers, so the request that crosses the allowance is paid for rather than refused — a guard rail with a margin, not a ceiling to the cent. And the figure is the deployment's own best-effort accounting, which an AI Gateway log can revise and a Durable Object restart can lose; it is not a billing record. Costs and tokens are attributed to the account that owns the workspace a request ran in, not to whoever sent the message.
 
 Where the deployment runs outside AI Gateway mode it has no catalog of its own, and every model is one a user added. The editor therefore also takes a model ID directly, so an allowlist can name one; `assignModelEntitlement()` still refuses an ID the account cannot run.
 
@@ -65,27 +69,23 @@ Two things this inherits rather than establishes. The domain rule is only as goo
 
 Captured from the running app with `DENY_NEW_ACCOUNT_MODELS=on` and four seeded accounts.
 
-The tab, before any search, and the account list a search returns — deployment admins marked, since this feature never caps them:
+The tab is a roster of every account, under an opaque handle, with names and email addresses masked. The masking is a courtesy to whoever is standing behind the admin, not an access control: an admin who can list accounts can reveal them, and the names are in the response either way.
 
-![The Users tab of the admin page, before any search](images/per-user-model-access-tab.png)
+![The Users tab listing accounts by handle, names and emails masked](images/per-user-model-access-roster.png)
 
-![The same panel listing four accounts](images/per-user-model-access-search.png)
+![The same list with names and emails revealed](images/per-user-model-access-roster-revealed.png)
 
-An account that gated registration created with no model access. It says so, and shows no request count: an account allowed nothing never reaches a cap.
+Opening an account goes to a page of its own, at `/admin/users/<handle>` — addressed by the handle, so no email address reaches a browser history or a pasted link. It carries what the account has used and the three limits on it.
 
-![The policy editor for an account allowed no model](images/per-user-model-access-denied.png)
+![An account's page, showing usage and limits](images/per-user-model-access-account.png)
 
-The same account once an admin allows a model and caps it. The usage line names the local reset time and the UTC midnight behind it, and says what spends a request.
+Limits saved: one allowed model, twenty-five dollars, two hundred requests a day. Each limit is a meter rather than two numbers to compare, because the question this page is opened with is whether an account is about to stop working. Amber from four fifths, red once spent.
 
-![The policy editor after saving one allowed model and a cap of 200 a day](images/per-user-model-access-assigned.png)
+![The account page after saving an allowed model, an allowance and a daily cap](images/per-user-model-access-limits.png)
 
-Removing a policy is a grant, not a reset, and the confirmation says so:
+The account sees the same figures on its own profile, so someone who runs out can see why before asking for more.
 
-![The removal confirmation, warning that removal leaves the account unrestricted](images/per-user-model-access-remove.png)
-
-The same screen in dark mode, from the Kumo tokens, with no colours of its own:
-
-![The Users tab in dark mode](images/per-user-model-access-dark.png)
+![The Model usage section of a user's own profile page](images/per-user-model-access-profile.png)
 
 ## Authority and audit
 
