@@ -21,8 +21,10 @@ export function sanitizeModelEntitlement(value: UserModelEntitlement | null): Us
   }
   // Iteration, rather than Array.some(), also rejects holes in a sparse array.
   for (const id of allowedModelIds) {
+    // \p{Cc} names every Unicode control character (C0, DEL and C1) without spelling the code
+    // points out, which would trip no-control-regex.
     if (typeof id !== "string" || id.length === 0 || id.length > MAX_ENTITLEMENT_MODEL_ID_LENGTH ||
-        id.trim() !== id || /[\u0000-\u001f\u007f]/.test(id)) {
+        id.trim() !== id || /\p{Cc}/u.test(id)) {
       throw new TypeError("Invalid allowed model IDs.");
     }
   }

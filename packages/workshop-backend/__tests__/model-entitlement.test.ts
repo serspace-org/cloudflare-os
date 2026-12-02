@@ -51,11 +51,16 @@ describe("model entitlement validation", () => {
     expect(() => sanitize(value)).toThrow(TypeError);
   });
 
+  // A sparse array, as a runtime caller could produce by deleting an entry: iteration must
+  // reject its hole. (Written with delete rather than `new Array(1)`, which trips no-new-array.)
+  const sparse: string[] = ["model"];
+  delete sparse[0];
+
   it.each([
     undefined, "model", [""], [" "], [" model"], ["model "], ["model\nname"],
     ["model\u0000name"], ["model\u007fname"], [4], ["same", "same"],
     ["x".repeat(201)], Array.from({ length: 501 }, (_, i) => `model-${i}`),
-    new Array(1),
+    sparse,
   ].map(allowedModelIds => ({ allowedModelIds })))("rejects invalid model IDs (case %#)", ({ allowedModelIds }) => {
     expect(() => sanitize({ allowedModelIds, dailyCallLimit: 1 })).toThrow(TypeError);
   });

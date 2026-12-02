@@ -60,8 +60,12 @@ function PolicyEditor({ admin, userId }: { admin: RpcStub<AdminApi>; userId: str
     try {
       const policy = clear ? null : { allowedModelIds: ids, dailyCallLimit }
       await admin.setUserModelEntitlement(userId, policy)
-      setView(previous => previous && { ...previous, policy })
-      if (clear) { setIds([]); setLimit('0') }
+      // Re-read the policy and its usage: the save may have been beaten by the user's own
+      // calls, and the server's stored policy is what the next editor should show.
+      const fresh = await admin.getUserModelEntitlement(userId)
+      setView(fresh)
+      setIds(fresh.policy?.allowedModelIds ?? [])
+      setLimit(String(fresh.policy?.dailyCallLimit ?? 0))
       setRestore(false); setMessage('Policy saved.')
     } catch { setMessage('Policy was not saved. Check model availability and your admin access, then retry.') }
     finally { setBusy(false) }
@@ -95,7 +99,7 @@ function PolicyEditor({ admin, userId }: { admin: RpcStub<AdminApi>; userId: str
       </fieldset>
       <button disabled={busy} className="underline" onClick={() => setRestore(!restore)}>Restore legacy defaults…</button>
       {restore && <div role="group" aria-label="Confirm restore">
-        <p>This removes the per-user policy. It does not suspend access; deployment defaults will apply.</p>
+        <p>Removing the per-user policy leaves the account unrestricted — the state of accounts created before per-user limits. It is not a deny-all policy, and it grants full model access to accounts that were created without one.</p>
         <button disabled={busy} className="border rounded p-2" onClick={() => void save(true)}>Confirm restore</button>
       </div>}
     </>}
