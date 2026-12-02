@@ -11,6 +11,7 @@ import SiteLogo from './components/SiteLogo'
 import { useDocumentTitle } from './useDocumentTitle'
 import AdminFormatsPanel from './components/format/AdminFormatsPanel'
 import { AdminModelsPanel } from './features/ai-models/AdminModelsPanel'
+import { AdminEntitlementsPanel } from './features/user-management/AdminEntitlementsPanel'
 import { AdminUpdatesPanel } from './features/deployment-updates/AdminUpdatesPanel'
 import { AdminAuditPanel } from './features/admin-audit/AdminAuditPanel'
 import { auditSettingsOf, type AuditSettings } from './features/admin-audit/auditSettings'
@@ -568,6 +569,8 @@ export default function AdminPage() {
           }}
         />
       )}
+
+      {activeTab === 'access' && <AdminEntitlementsPanel admin={admin.api} />}
 
       {/* Sign-ups and user search */}
       {activeTab === 'access' && (

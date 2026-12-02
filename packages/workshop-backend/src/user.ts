@@ -1757,7 +1757,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       if (!this.storage.created.get()) {
         throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.userNotFound);
       }
-      if (next !== null) {
+      if (next !== null && next.allowedModelIds.length > 0) {
         const models = [...await this.listModels("language"), ...await this.listModels("decision")];
         if (next.allowedModelIds.some(id => !models.some(model => model.id === id))) {
           throw new Error("The policy names a model unavailable to this account.");
