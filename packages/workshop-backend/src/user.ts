@@ -39,7 +39,7 @@ import { DIRECTORY_ACTIVITY_INTERVAL_MS, type UserDirectoryActivity } from "./us
 import { adminAccessPolicy, adminSettingChange, type AdminSettingActor, type AdminViewTerms } from "./admin-access.js";
 import { openAdminUserView } from "./admin-user-view.js";
 import { UserSubscriptions } from "./user-subscriptions.js";
-import { ModelEntitlementError, sanitizeModelEntitlement } from "./model-entitlement.js";
+import { ModelEntitlementError, denyNewAccountModels, sanitizeModelEntitlement } from "./model-entitlement.js";
 import { isDeploymentAdmin } from "./auth/config.js";
 
 const logger = createWorkshopLogger("workshop.user");
@@ -1845,9 +1845,14 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     }
   }
 
-  /** New non-admin accounts start denied; existing accounts are not silently migrated. */
+  /**
+   * Where the deployment gates registration (DENY_NEW_ACCOUNT_MODELS), a new non-admin account is
+   * created with no model access until an admin assigns it a policy. Off by default, so a
+   * deployment that does not manage per-user limits creates accounts exactly as it did before.
+   * Existing accounts are never migrated either way.
+   */
   private initializeModelEntitlement(userId: string): void {
-    if (!isDeploymentAdmin(this.env, userId)) {
+    if (denyNewAccountModels(this.env) && !isDeploymentAdmin(this.env, userId)) {
       this.storage.modelEntitlement.put({ allowedModelIds: [], dailyCallLimit: 0 });
     }
   }
@@ -1902,7 +1907,9 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     if (modelId !== null) {
       let entitlement = this.storage.modelEntitlement.get();
       if (entitlement && !entitlement.allowedModelIds.includes(modelId)) {
-        throw new Error("This model is not enabled for your account.");
+        // The same refusal class consumeModelRequest() throws, so a caller that classifies one
+        // classifies both (see overseer's usage_limit).
+        throw new ModelEntitlementError("MODEL_NOT_ENTITLED");
       }
     }
     let models = await getGatewayModels(this.env);

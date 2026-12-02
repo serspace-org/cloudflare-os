@@ -150,31 +150,74 @@ describe("per-user model quota consumption", () => {
   });
 });
 
-describe("new-account model entitlement defaults", () => {
-  it("denies new non-admin accounts and leaves deployment admins unrestricted", async () => {
-    const person = env.TEST_USER.getByName(`entitlement-person-${crypto.randomUUID()}`);
+describe("DENY_NEW_ACCOUNT_MODELS", () => {
+  // The switch is off in this suite's bindings, as it is on a deployment that does not manage
+  // per-user limits; `gated` turns it on for one sign-up. Turning it on globally would deny every
+  // account the rest of the suites create a model they added themselves.
+  async function gated<T>(body: () => Promise<T>): Promise<T> {
+    (env as Record<string, unknown>).DENY_NEW_ACCOUNT_MODELS = "on";
+    try {
+      return await body();
+    } finally {
+      delete (env as Record<string, unknown>).DENY_NEW_ACCOUNT_MODELS;
+    }
+  }
+
+  it("leaves a new account on deployment defaults while it is off", async () => {
+    const person = env.TEST_USER.getByName(`entitlement-open-${crypto.randomUUID()}`);
     await runInDurableObject(person, async user => {
       await user.createAccount("person@example.test", "Person", new Uint8Array([1, 2, 3]));
-      expect(user.getModelEntitlement()).toEqual({ allowedModelIds: [], dailyCallLimit: 0 });
+      expect(user.getModelEntitlement()).toBeNull();
     });
-    const admin = env.TEST_USER.getByName(`entitlement-admin-${crypto.randomUUID()}`);
-    await runInDurableObject(admin, async user => {
-      await user.createAccount("deployment-admin@example.test", "Admin", new Uint8Array([1, 2, 3]));
+    const viaAccess = env.TEST_USER.getByName(`entitlement-open-access-${crypto.randomUUID()}`);
+    await runInDurableObject(viaAccess, async user => {
+      await user.authenticateFromCfAccess("person@example.test", true);
       expect(user.getModelEntitlement()).toBeNull();
     });
   });
 
-  it("denies a first Access sign-in of a non-admin, not an admin's", async () => {
-    const person = env.TEST_USER.getByName(`entitlement-access-${crypto.randomUUID()}`);
-    await runInDurableObject(person, async user => {
-      await user.authenticateFromCfAccess("person@example.test", true);
-      expect(user.getModelEntitlement()).toEqual({ allowedModelIds: [], dailyCallLimit: 0 });
+  it("denies a new non-admin account while it is on, and never an admin", async () => {
+    await gated(async () => {
+      const person = env.TEST_USER.getByName(`entitlement-person-${crypto.randomUUID()}`);
+      await runInDurableObject(person, async user => {
+        await user.createAccount("person@example.test", "Person", new Uint8Array([1, 2, 3]));
+        expect(user.getModelEntitlement()).toEqual({ allowedModelIds: [], dailyCallLimit: 0 });
+      });
+      const admin = env.TEST_USER.getByName(`entitlement-admin-${crypto.randomUUID()}`);
+      await runInDurableObject(admin, async user => {
+        await user.createAccount("deployment-admin@example.test", "Admin", new Uint8Array([1, 2, 3]));
+        expect(user.getModelEntitlement()).toBeNull();
+      });
     });
-    const admin = env.TEST_USER.getByName(`entitlement-access-admin-${crypto.randomUUID()}`);
-    await runInDurableObject(admin, async user => {
-      await user.authenticateFromCfAccess("deployment-admin@example.test", true);
-      expect(user.getModelEntitlement()).toBeNull();
+  });
+
+  it("denies a first Access sign-in of a non-admin while it is on, not an admin's", async () => {
+    await gated(async () => {
+      const person = env.TEST_USER.getByName(`entitlement-access-${crypto.randomUUID()}`);
+      await runInDurableObject(person, async user => {
+        await user.authenticateFromCfAccess("person@example.test", true);
+        expect(user.getModelEntitlement()).toEqual({ allowedModelIds: [], dailyCallLimit: 0 });
+      });
+      const admin = env.TEST_USER.getByName(`entitlement-access-admin-${crypto.randomUUID()}`);
+      await runInDurableObject(admin, async user => {
+        await user.authenticateFromCfAccess("deployment-admin@example.test", true);
+        expect(user.getModelEntitlement()).toBeNull();
+      });
     });
+  });
+
+  it("keeps deployment defaults for a value that is neither on nor off", async () => {
+    (env as Record<string, unknown>).DENY_NEW_ACCOUNT_MODELS = "true";
+    try {
+      const person = env.TEST_USER.getByName(`entitlement-bogus-${crypto.randomUUID()}`);
+      await runInDurableObject(person, async user => {
+        await user.createAccount("person@example.test", "Person", new Uint8Array([1, 2, 3]));
+        // Fails to the less restrictive setting on purpose: see denyNewAccountModels().
+        expect(user.getModelEntitlement()).toBeNull();
+      });
+    } finally {
+      delete (env as Record<string, unknown>).DENY_NEW_ACCOUNT_MODELS;
+    }
   });
 });
 

@@ -32,7 +32,9 @@ What is checked against the allowlist but consumes nothing:
 
 ## Accounts and defaults
 
-- Accounts created by this code — every sign-up path — are born denied if the account is not a deployment admin: an empty allowlist and a cap of 0.
+- Gated registration is opt-in per deployment, through the `DENY_NEW_ACCOUNT_MODELS` environment variable ("on" or "off", off while unset). It is an environment variable, beside `ADMINS`, so a compromised admin session cannot open registration.
+- With it **on**, an account created by any sign-up path is born denied unless it is a deployment admin's: an empty allowlist and a cap of 0.
+- With it **off**, which is the default, a new account is created exactly as it was before this feature: no policy, deployment defaults. This is deliberate. A deployment that does not manage per-user limits must keep creating usable accounts, so an unrecognised value for the variable also leaves registration open rather than denying every new sign-up a model they themselves added. The restriction that must fail closed is the policy, and an assigned policy does.
 - Deployment admins are never capped by this feature; assigning them a policy is possible but pointless.
 - Accounts that predate the feature carry no policy and stay unrestricted until an admin assigns one; nothing is migrated on deploy.
 - An admin can also explicitly clear a policy back to null ("Restore legacy defaults"). Clearing leaves the account **unrestricted** — for a born-denied account there are no legacy defaults to restore, so this one confirmed, audited action grants full model access. Treat it as a grant, not as a neutral reset.
@@ -46,7 +48,7 @@ Only deployment admins (the existing superadmin authority) can search users for 
 
 ## Rollout
 
-1. Merge and deploy the OS-side entitlement support while leaving website PR #25 unmerged.
+1. Merge and deploy the OS-side entitlement support while leaving website PR #25 unmerged. Set `DENY_NEW_ACCOUNT_MODELS=on` in the deployment that wants gated registration; leaving it unset changes nothing for an existing deployment.
 2. In Cloudflare Zero Trust, keep the current application protected and add approved emails to its existing allow policy. Do not add an `Everyone`/bypass policy.
 3. Enable signups in the OS Admin page so Access-approved users can provision on first sign-in.
 4. Assign a model allowlist and daily-call cap in OS Admin before the user makes model calls.
