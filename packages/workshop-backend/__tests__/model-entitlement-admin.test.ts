@@ -34,7 +34,8 @@ describe("admin entitlement assignment", () => {
       await expect(user.assignModelEntitlement({ allowedModelIds: ["missing-model"], dailyCallLimit: 1 }, actor))
           .rejects.toThrow();
       await user.assignModelEntitlement({ allowedModelIds: [], dailyCallLimit: 0 }, actor);
-      expect(user.getModelEntitlement()).toEqual({ allowedModelIds: [], dailyCallLimit: 0 });
+      expect(user.getModelEntitlement())
+          .toEqual({ allowedModelIds: [], dailyCallLimit: 0, spendLimitUsd: null });
     });
   });
 });

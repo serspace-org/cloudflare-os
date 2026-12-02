@@ -35,13 +35,14 @@ describe("model entitlement validation", () => {
   it("distinguishes an absent policy from a deny-all policy", () => {
     expect(sanitize(null)).toBeNull();
     expect(sanitize({ allowedModelIds: [], dailyCallLimit: 0 }))
-        .toEqual({ allowedModelIds: [], dailyCallLimit: 0 });
+        .toEqual({ allowedModelIds: [], dailyCallLimit: 0, spendLimitUsd: null });
   });
 
   it("copies only policy fields without changing model identities", () => {
     const input = { allowedModelIds: ["Provider/Model", "provider/model"], dailyCallLimit: 12, extra: true };
     const result = sanitize(input)!;
-    expect(result).toEqual({ allowedModelIds: ["Provider/Model", "provider/model"], dailyCallLimit: 12 });
+    expect(result).toEqual(
+        { allowedModelIds: ["Provider/Model", "provider/model"], dailyCallLimit: 12, spendLimitUsd: null });
     expect(result.allowedModelIds).not.toBe(input.allowedModelIds);
     input.allowedModelIds.push("another");
     expect(result.allowedModelIds).toHaveLength(2);
@@ -74,8 +75,22 @@ describe("model entitlement validation", () => {
     const policy = {
       allowedModelIds: Array.from({ length: 500 }, (_, i) => `${i}`.padEnd(200, "x")),
       dailyCallLimit: 1_000_000,
+      spendLimitUsd: 1_000_000,
     };
     expect(sanitize(policy)).toEqual(policy);
+  });
+
+  it("treats an allowance as optional, bounded, and rounded to the cent", () => {
+    const base = { allowedModelIds: ["model"], dailyCallLimit: 1 };
+    // A policy stored before the allowance existed stays uncapped rather than becoming zero.
+    expect(sanitize(base)!.spendLimitUsd).toBeNull();
+    expect(sanitize({ ...base, spendLimitUsd: null })!.spendLimitUsd).toBeNull();
+    expect(sanitize({ ...base, spendLimitUsd: 0 })!.spendLimitUsd).toBe(0);
+    // Rounded, so the editor round-trips a value and the audit log records no phantom change.
+    expect(sanitize({ ...base, spendLimitUsd: 12.345 })!.spendLimitUsd).toBe(12.35);
+    for (const bad of [-1, Number.NaN, Infinity, 1_000_001, "5", {}]) {
+      expect(() => sanitize({ ...base, spendLimitUsd: bad })).toThrow(TypeError);
+    }
   });
 });
 
@@ -181,7 +196,8 @@ describe("DENY_NEW_ACCOUNT_MODELS", () => {
       const person = env.TEST_USER.getByName(`entitlement-person-${crypto.randomUUID()}`);
       await runInDurableObject(person, async user => {
         await user.createAccount("person@example.test", "Person", new Uint8Array([1, 2, 3]));
-        expect(user.getModelEntitlement()).toEqual({ allowedModelIds: [], dailyCallLimit: 0 });
+        expect(user.getModelEntitlement())
+            .toEqual({ allowedModelIds: [], dailyCallLimit: 0, spendLimitUsd: 0 });
       });
       const admin = env.TEST_USER.getByName(`entitlement-admin-${crypto.randomUUID()}`);
       await runInDurableObject(admin, async user => {
@@ -196,7 +212,8 @@ describe("DENY_NEW_ACCOUNT_MODELS", () => {
       const person = env.TEST_USER.getByName(`entitlement-access-${crypto.randomUUID()}`);
       await runInDurableObject(person, async user => {
         await user.authenticateFromCfAccess("person@example.test", true);
-        expect(user.getModelEntitlement()).toEqual({ allowedModelIds: [], dailyCallLimit: 0 });
+        expect(user.getModelEntitlement())
+            .toEqual({ allowedModelIds: [], dailyCallLimit: 0, spendLimitUsd: 0 });
       });
       const admin = env.TEST_USER.getByName(`entitlement-access-admin-${crypto.randomUUID()}`);
       await runInDurableObject(admin, async user => {
@@ -277,6 +294,57 @@ describe("policy refusals and uncharged helper requests", () => {
       // A model the policy does not name stays the user's own to manage.
       user.storage.aiModels.put(storedModel("spare-model"));
       await user.deleteModel("spare-model");
+    });
+  });
+});
+
+describe("the spending allowance", () => {
+  it("counts recorded spend and then refuses, charged or not", async () => {
+    const stub = env.TEST_USER.getByName(`entitlement-spend-${crypto.randomUUID()}`);
+    await inEntitled(stub, async user => {
+      user.storage.aiModels.put(storedModel("approved-model"));
+      user.storage.modelEntitlement.put(
+          { allowedModelIds: ["approved-model"], dailyCallLimit: 100, spendLimitUsd: 1 });
+
+      await user.consumeModelRequest(MODEL_CONFIG, "approved-model");
+      user.recordModelSpend(0.4);
+      expect(user.getModelEntitlementUsage())
+          .toMatchObject({ spentUsd: 0.4, spendLimitUsd: 1, remainingUsd: 0.6 });
+
+      // Still inside the allowance, so the next request starts.
+      await user.consumeModelRequest(MODEL_CONFIG, "approved-model");
+      // The request that crosses the line is paid for, not refused: its cost is only known now.
+      user.recordModelSpend(0.8);
+      expect(user.getModelEntitlementUsage()).toMatchObject({ remainingUsd: 0 });
+
+      const refused = await user.consumeModelRequest(MODEL_CONFIG, "approved-model")
+          .then(() => null, (error: unknown) => error);
+      expect(isModelEntitlementRefusal(refused)).toBe(true);
+      expect((refused as Error).message).toMatch(/spending allowance/i);
+      // A helper request spends money too, so an exhausted allowance stops it as well, even
+      // though it is never charged against the daily count.
+      await expect(user.consumeModelRequest(MODEL_CONFIG, undefined, false)).rejects.toThrow();
+      // The daily cap was nowhere near reached: the allowance alone stopped the account.
+      expect(user.getModelEntitlementUsage()).toMatchObject({ used: 2, remaining: 98 });
+    });
+  });
+
+  it("leaves spend uncapped where no allowance is set, and ignores nonsense costs", async () => {
+    const stub = env.TEST_USER.getByName(`entitlement-uncapped-${crypto.randomUUID()}`);
+    await inEntitled(stub, async user => {
+      user.storage.aiModels.put(storedModel("approved-model"));
+      user.storage.modelEntitlement.put(
+          { allowedModelIds: ["approved-model"], dailyCallLimit: 10, spendLimitUsd: null });
+      user.recordModelSpend(1000);
+      expect(user.getModelEntitlementUsage())
+          .toMatchObject({ spentUsd: 1000, spendLimitUsd: null, remainingUsd: null });
+      await user.consumeModelRequest(MODEL_CONFIG, "approved-model");
+
+      // A caller recording a cost has already incurred it, so this never throws; a figure that
+      // is not a positive number is simply not counted.
+      const before = user.getModelEntitlementUsage().spentUsd;
+      for (const bad of [0, -5, Number.NaN, Infinity]) user.recordModelSpend(bad);
+      expect(user.getModelEntitlementUsage().spentUsd).toBe(before);
     });
   });
 });

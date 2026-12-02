@@ -11197,6 +11197,18 @@ class OverseerImpl implements AgentHooks {
 
     this.storage.chatMeta.put(meta);
     this.storage.totalCost.put(this.storage.totalCost.get() + cost);
+
+    // The same figure against the owner's spending allowance, charged where the workspace's own
+    // total is: this is the one place a request's cost is known, and the allowance is deliberately
+    // measured by the same best-effort accounting the UI shows rather than a second estimate.
+    // Fire-and-forget, as the cost itself is: a lost update under-counts a guard rail, while
+    // awaiting here would put a cross-object call on the path that records a turn's result.
+    if (this.ownerId) {
+      this.users.get(this.users.idFromString(this.ownerId)).recordModelSpend(cost)
+          .catch((err: unknown) => this.logger.warn("failed to charge a model request to its owner", {
+            event: "user.entitlement.spend.failed", error: err,
+          }));
+    }
   }
 
   // Fetches an AI Gateway log entry and adds the cost to the given chat ID's cost indicator.

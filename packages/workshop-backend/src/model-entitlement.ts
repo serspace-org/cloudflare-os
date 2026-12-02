@@ -40,6 +40,8 @@ export function denyNewAccountModels(env: Cloudflare.Env): boolean {
 export const MAX_ENTITLEMENT_MODELS = 500;
 export const MAX_ENTITLEMENT_MODEL_ID_LENGTH = 200;
 export const MAX_ENTITLEMENT_DAILY_CALLS = 1_000_000;
+/** The largest allowance an admin may assign, in US dollars. */
+export const MAX_ENTITLEMENT_SPEND_USD = 1_000_000;
 
 /**
  * Validate before writing and copy only policy fields. Null explicitly clears the policy;
@@ -71,11 +73,26 @@ export function sanitizeModelEntitlement(value: UserModelEntitlement | null): Us
       dailyCallLimit > MAX_ENTITLEMENT_DAILY_CALLS) {
     throw new TypeError("Daily call limit must be a whole number from 0 to 1,000,000.");
   }
-  return { allowedModelIds: [...allowedModelIds], dailyCallLimit };
+  // Absent, rather than null, on a policy stored before the allowance existed: that account's
+  // spend is uncapped, which is what it has been all along, and an admin opts it in.
+  const { spendLimitUsd = null } = value;
+  if (spendLimitUsd !== null &&
+      (typeof spendLimitUsd !== "number" || !Number.isFinite(spendLimitUsd) ||
+       spendLimitUsd < 0 || spendLimitUsd > MAX_ENTITLEMENT_SPEND_USD)) {
+    throw new TypeError("Spend allowance must be null, or a number of dollars from 0 to 1,000,000.");
+  }
+  return {
+    allowedModelIds: [...allowedModelIds],
+    dailyCallLimit,
+    // Rounded to the cent, so a policy round-trips through the editor unchanged and an audit
+    // record does not record a difference no one asked for.
+    spendLimitUsd: spendLimitUsd === null ? null : Math.round(spendLimitUsd * 100) / 100,
+  };
 }
 
 /** Why a model request was refused by the account's policy, rather than by a failure. */
-export type ModelEntitlementRefusal = "MODEL_NOT_ENTITLED" | "MODEL_QUOTA_EXHAUSTED";
+export type ModelEntitlementRefusal =
+    "MODEL_NOT_ENTITLED" | "MODEL_QUOTA_EXHAUSTED" | "MODEL_ALLOWANCE_SPENT";
 
 /**
  * A policy refusal from UserDurableObject.consumeModelRequest(): ordinary control flow, not an
@@ -88,8 +105,10 @@ export class ModelEntitlementError extends Error {
   constructor(refusal: ModelEntitlementRefusal, resetAt?: string) {
     super(refusal === "MODEL_NOT_ENTITLED"
         ? "This model is not enabled for your account."
-        : `You have reached your daily model request limit.${
-            resetAt === undefined ? "" : ` It resets at ${resetAt}.`}`);
+        : refusal === "MODEL_ALLOWANCE_SPENT"
+          ? "Your account has used its model spending allowance. Ask an administrator to raise it."
+          : `You have reached your daily model request limit.${
+              resetAt === undefined ? "" : ` It resets at ${resetAt}.`}`);
     this.name = "ModelEntitlementError";
     this.refusal = refusal;
   }

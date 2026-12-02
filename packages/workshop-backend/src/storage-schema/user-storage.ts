@@ -390,6 +390,10 @@ export function makeUserStorage(storage: DurableObjectStorage) {
       // Admin-assigned model allowlist and daily quota. Absent for legacy accounts until assigned.
       modelEntitlement: <UserModelEntitlement | null>null,
       entitlementUsage: <{ day: string; count: number } | null>null,
+      // Estimated dollars of inference charged to this account against its allowance. A running
+      // total with no reset: an admin raises the allowance rather than clearing the spend, so the
+      // figure stays an answer to "what has this account cost us".
+      entitlementSpendUsd: 0,
 
       // Per-user free-tier daily LLM-call counter (only used when ENABLE_CLOUDFLARE_LIMITS is on).
       // Stores the current UTC day and the calls made that day; a stale `day` implicitly resets the

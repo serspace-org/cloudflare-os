@@ -1786,13 +1786,31 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   /** Today's spend against the account's cap, and when it resets. Null bounds while no policy
    * caps the account: a legacy account's usage is counted by nothing. */
   getModelEntitlementUsage(): UserModelEntitlementUsage {
+    const policy = this.storage.modelEntitlement.get();
     const stored = this.storage.entitlementUsage.get();
     const used = stored?.day === utcDayKey() ? stored.count : 0;
-    const limit = this.storage.modelEntitlement.get()?.dailyCallLimit ?? null;
+    const limit = policy?.dailyCallLimit ?? null;
+    const spentUsd = this.storage.entitlementSpendUsd.get();
+    const spendLimitUsd = policy?.spendLimitUsd ?? null;
     return {
       used, limit, remaining: limit === null ? null : Math.max(0, limit - used),
       resetAt: nextUtcMidnightIso(),
+      spentUsd,
+      spendLimitUsd,
+      remainingUsd: spendLimitUsd === null ? null : Math.max(0, spendLimitUsd - spentUsd),
     };
+  }
+
+  /**
+   * Internal only: add a model request's estimated cost to the account's running total, which the
+   * allowance is checked against. Best-effort by nature -- the figure comes from the deployment's
+   * own accounting, which an AI Gateway log can revise and a Durable Object restart can lose (see
+   * OverseerDurableObject's #addRequestCost) -- so it never throws and never refuses: a caller
+   * recording a cost has already incurred it.
+   */
+  recordModelSpend(usd: number): void {
+    if (!Number.isFinite(usd) || usd <= 0) return;
+    this.storage.entitlementSpendUsd.put(this.storage.entitlementSpendUsd.get() + usd);
   }
 
   /**
@@ -1820,8 +1838,11 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
           resolved.config.model === config.model && resolved.config.apiUrl === config.apiUrl;
     });
     if (!allowed) throw new ModelEntitlementError("MODEL_NOT_ENTITLED");
-    if (!charge) return;
     const usage = this.getModelEntitlementUsage();
+    // Checked even for an uncharged helper request: an account that has spent its allowance
+    // should stop costing money, whoever asked for the request.
+    if (usage.remainingUsd === 0) throw new ModelEntitlementError("MODEL_ALLOWANCE_SPENT");
+    if (!charge) return;
     if (usage.remaining === 0) throw new ModelEntitlementError("MODEL_QUOTA_EXHAUSTED", usage.resetAt);
     this.storage.entitlementUsage.put({ day: utcDayKey(), count: usage.used + 1 });
   }
@@ -1853,7 +1874,9 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    */
   private initializeModelEntitlement(userId: string): void {
     if (denyNewAccountModels(this.env) && !isDeploymentAdmin(this.env, userId)) {
-      this.storage.modelEntitlement.put({ allowedModelIds: [], dailyCallLimit: 0 });
+      // No models, no requests, and no allowance to spend until an admin assigns one.
+      this.storage.modelEntitlement.put(
+          { allowedModelIds: [], dailyCallLimit: 0, spendLimitUsd: 0 });
     }
   }
 

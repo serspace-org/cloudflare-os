@@ -13,10 +13,65 @@ type GatewayModels = AdminSettingsView['gatewayModels']
 /** The largest cap AdminApi.setUserModelEntitlement() accepts (see UserModelEntitlement). */
 const MAX_DAILY_CALLS = 1_000_000
 
+/** The largest allowance AdminApi.setUserModelEntitlement() accepts, in US dollars. */
+const MAX_SPEND_USD = 1_000_000
+
+/** Dollars as an admin reads them: cents while small, whole cents throughout. */
+function money(value: number): string {
+  return `$${value.toFixed(2)}`
+}
+
 /**
- * Per-user model access, in the Access tab beside the sign-up controls: a deployment admin finds
- * an account, chooses which models it may run, and caps its model requests per UTC day. The
- * backend enforces both; nothing here is a client-side restriction.
+ * One allowance and what is left of it. A bar as well as a number, because the question an admin
+ * is asking here is "is this account about to stop working", which a proportion answers and two
+ * figures make you compute.
+ */
+function Usage({ label, used, limit, format, footnote }: {
+  label: string
+  used: number
+  limit: number | null
+  format: (value: number) => string
+  footnote: string
+}) {
+  const proportion = limit === null || limit === 0 ? null : Math.min(1, used / limit)
+  const spent = proportion !== null && proportion >= 1
+  const close = proportion !== null && proportion >= 0.8 && !spent
+  return (
+    <div className="space-y-1">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 text-sm">
+        <span className="font-medium">{label}</span>
+        <span className={spent ? 'text-kumo-danger font-medium'
+          : close ? 'text-kumo-warning font-medium' : 'text-kumo-subtle'}>
+          {format(used)}{limit === null ? ' — no cap' : ` of ${format(limit)}`}
+          {spent ? ' — exhausted' : close ? ' — nearly used up' : ''}
+        </span>
+      </div>
+      {proportion !== null && (
+        <div
+          className="h-1.5 rounded-full bg-kumo-tint overflow-hidden"
+          role="meter"
+          aria-label={label}
+          aria-valuenow={Math.round(proportion * 100)}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuetext={`${format(used)} of ${format(limit!)}`}
+        >
+          <div
+            className={`h-full rounded-full ${spent ? 'bg-kumo-danger'
+              : close ? 'bg-kumo-warning' : 'bg-kumo-brand'}`}
+            style={{ width: `${proportion * 100}%` }}
+          />
+        </div>
+      )}
+      <p className="text-sm text-kumo-subtle">{footnote}</p>
+    </div>
+  )
+}
+
+/**
+ * Per-user model access, the Admin area's Users tab: a deployment admin finds an account, chooses
+ * which models it may run, caps its requests per UTC day, and sets what it may spend in total.
+ * The backend enforces all three; nothing here is a client-side restriction.
  *
  * The model choices are the deployment's own catalog. An account's own added models are not shown:
  * reporting those is the audited AdminUserView.listModels()'s job (`cf-os api`), so one already
@@ -132,6 +187,7 @@ function PolicyEditor({ admin, userId, gatewayModels }: {
   const [view, setView] = useState<AdminUserEntitlementView | null>(null)
   const [ids, setIds] = useState<string[]>([])
   const [limit, setLimit] = useState('0')
+  const [spend, setSpend] = useState('')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [failed, setFailed] = useState(false)
@@ -145,6 +201,8 @@ function PolicyEditor({ admin, userId, gatewayModels }: {
       setView(result)
       setIds(result.policy?.allowedModelIds ?? [])
       setLimit(String(result.policy?.dailyCallLimit ?? 0))
+      setSpend(result.policy?.spendLimitUsd === null || result.policy === null
+        ? '' : String(result.policy.spendLimitUsd))
     }, (err: unknown) => {
       logRpcFailure('admin.getUserModelEntitlement', err)
       if (cancelled) return
@@ -161,19 +219,30 @@ function PolicyEditor({ admin, userId, gatewayModels }: {
     if (!clear && (limit.trim() === '' || !Number.isSafeInteger(dailyCallLimit) ||
         dailyCallLimit < 0 || dailyCallLimit > MAX_DAILY_CALLS)) {
       setFailed(true)
-      setMessage('Enter a whole-number limit between 0 and 1,000,000.')
+      setMessage('Enter a whole-number request limit between 0 and 1,000,000.')
+      return
+    }
+    // Blank leaves spend uncapped, which is a deliberate choice and not the same as zero.
+    const spendLimitUsd = spend.trim() === '' ? null : Number(spend)
+    if (!clear && spendLimitUsd !== null && (!Number.isFinite(spendLimitUsd) ||
+        spendLimitUsd < 0 || spendLimitUsd > MAX_SPEND_USD)) {
+      setFailed(true)
+      setMessage('Enter a spending allowance between 0 and 1,000,000 dollars, or leave it empty for no cap.')
       return
     }
     setBusy(true)
     setMessage('')
     try {
-      await admin.setUserModelEntitlement(userId, clear ? null : { allowedModelIds: ids, dailyCallLimit })
+      await admin.setUserModelEntitlement(
+        userId, clear ? null : { allowedModelIds: ids, dailyCallLimit, spendLimitUsd })
       // Re-read the policy and its usage: the save may have been beaten by the user's own calls,
       // and the server's stored policy is what the next editor should show.
       const fresh = await admin.getUserModelEntitlement(userId)
       setView(fresh)
       setIds(fresh.policy?.allowedModelIds ?? [])
       setLimit(String(fresh.policy?.dailyCallLimit ?? 0))
+      setSpend(fresh.policy?.spendLimitUsd === null || fresh.policy === null
+        ? '' : String(fresh.policy.spendLimitUsd))
       setRestore(false)
       setFailed(false)
       setMessage('Policy saved.')
@@ -218,12 +287,29 @@ function PolicyEditor({ admin, userId, gatewayModels }: {
           {/* Only once a model is allowed is a request count meaningful: an account allowed
             * nothing never reaches its cap. */}
           {view.policy !== null && view.policy.allowedModelIds.length > 0 && (
-            <p className="text-sm text-kumo-subtle">
-              {view.usage.used} of {view.usage.limit} requests used today; the count resets at{' '}
-              {new Date(view.usage.resetAt).toLocaleString()} (UTC midnight). One agent turn, and
-              each call a gadget makes through a model binding, counts as one. Chat titles and
-              other automatic requests are not counted.
-            </p>
+            <>
+              <Usage
+                label="Requests today"
+                used={view.usage.used}
+                limit={view.usage.limit}
+                format={(value) => String(value)}
+                footnote={`Resets at ${new Date(view.usage.resetAt).toLocaleString()} (UTC midnight).`}
+              />
+              <Usage
+                label="Spent of allowance"
+                used={view.usage.spentUsd}
+                limit={view.usage.spendLimitUsd}
+                format={money}
+                footnote={view.usage.spendLimitUsd === null
+                  ? 'No allowance set: spend is uncapped. Enter one below to cap it.'
+                  : 'An estimate, and a running total that no reset clears. Raise the allowance below to give this account more.'}
+              />
+              <p className="text-sm text-kumo-subtle">
+                One agent turn, and each call a gadget makes through a model binding, counts as one
+                request. Chat titles and other automatic requests are not counted, though their
+                cost is.
+              </p>
+            </>
           )}
 
           <fieldset disabled={busy} className="space-y-2">
@@ -280,6 +366,29 @@ function PolicyEditor({ admin, userId, gatewayModels }: {
                   Add model
                 </Button>
               </div>
+            </div>
+
+            <div className="pt-2">
+              <label htmlFor="entitlement-spend" className="block text-sm font-medium mb-1">
+                Spending allowance (USD)
+              </label>
+              <Input
+                id="entitlement-spend"
+                aria-label="Spending allowance in US dollars"
+                type="number"
+                min="0"
+                max={String(MAX_SPEND_USD)}
+                step="0.01"
+                value={spend}
+                placeholder="No cap"
+                aria-describedby="entitlement-spend-hint"
+                onChange={(event) => setSpend(event.target.value)}
+              />
+              <p id="entitlement-spend-hint" className="text-sm text-kumo-subtle mt-1">
+                Total, not per day, and it does not reset. Leave empty for no cap. Because a
+                request&rsquo;s cost is only known once it answers, the request that crosses the
+                line is paid for rather than refused.
+              </p>
             </div>
 
             <div className="pt-2">

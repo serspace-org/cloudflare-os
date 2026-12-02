@@ -2066,6 +2066,19 @@ export type UserModelEntitlement = {
   /** How many model requests the account may make per UTC day, 0 to 1,000,000. One agent turn and
    * each call a gadget makes through a model binding count as one. */
   dailyCallLimit: number;
+  /**
+   * What the account may spend on inference in total, in US dollars, across its whole life -- an
+   * allowance, not a rate: it does not reset, and an admin raises it when the account needs more.
+   * Null leaves spend uncapped, and is what an account assigned a policy before this field
+   * existed carries.
+   *
+   * It bounds an estimate. Inference cost is only known after a request answers, so a request
+   * starts whenever the allowance is not already spent and the one that crosses the line is
+   * paid for, not refused; and the figures behind it are the deployment's own best-effort
+   * accounting (see OverseerDurableObject's #addRequestCost), not a billing record. Treat it as
+   * a guard rail with a margin, not a hard ceiling to the cent.
+   */
+  spendLimitUsd: number | null;
 };
 
 /**
@@ -2082,16 +2095,28 @@ export type AdminUserEntitlementView = {
   usage: UserModelEntitlementUsage;
 };
 
-/** What an account has spent against its daily model cap, and when the cap next resets. */
+/**
+ * What an account has spent against its policy: requests against today's cap, and dollars against
+ * its lifetime allowance. The two are independent -- an account can be stopped by either.
+ */
 export type UserModelEntitlementUsage = {
   /** Requests charged to the account so far in the current UTC day. */
   used: number;
-  /** The policy's cap, or null while the account has no policy. */
+  /** The policy's daily request cap, or null while the account has no policy. */
   limit: number | null;
-  /** How many requests remain, or null while the account has no policy. */
+  /** How many requests remain today, or null while the account has no policy. */
   remaining: number | null;
-  /** When the count resets: the next UTC midnight, as an ISO 8601 string. */
+  /** When the request count resets: the next UTC midnight, as an ISO 8601 string. */
   resetAt: string;
+  /**
+   * Estimated US dollars of inference charged to the account since its allowance was last
+   * raised from zero -- a running total that no reset clears (see UserModelEntitlement).
+   */
+  spentUsd: number;
+  /** The policy's lifetime spend allowance, or null while spend is uncapped. */
+  spendLimitUsd: number | null;
+  /** Dollars left of the allowance, floored at zero; null while spend is uncapped. */
+  remainingUsd: number | null;
 };
 
 /** Options for AdminApi.listUsers(). */

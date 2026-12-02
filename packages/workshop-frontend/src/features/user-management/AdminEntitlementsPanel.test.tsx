@@ -30,7 +30,10 @@ function checkbox(label: string) {
   return found!.querySelector('input[type=checkbox]') as HTMLInputElement
 }
 
-const usage = { used: 1, limit: 5, remaining: 4, resetAt: '2026-01-01T00:00:00.000Z' }
+const usage = {
+  used: 1, limit: 5, remaining: 4, resetAt: '2026-01-01T00:00:00.000Z',
+  spentUsd: 4.5, spendLimitUsd: 5, remainingUsd: 0.5,
+}
 
 // Only what the panel reads: the deployment's own catalog, one model enabled and one off.
 const gatewayModels = { models: [
@@ -68,8 +71,8 @@ describe('AdminEntitlementsPanel', () => {
     await open(api)
     expect(container.textContent).toContain('No per-user policy')
     await click('Save policy')
-    expect(api.setUserModelEntitlement)
-        .toHaveBeenCalledWith('person', { allowedModelIds: [], dailyCallLimit: 0 })
+    expect(api.setUserModelEntitlement).toHaveBeenCalledWith(
+      'person', { allowedModelIds: [], dailyCallLimit: 0, spendLimitUsd: null })
     expect(container.textContent).toContain('Policy saved.')
     // An account allowed nothing says so, and shows no request count: it never reaches its cap.
     expect(container.textContent).toContain('No model is allowed')
@@ -84,24 +87,25 @@ describe('AdminEntitlementsPanel', () => {
     expect(container.textContent).not.toContain('Off Model')
     await act(async () => { checkbox('Enabled Model').click() })
     await click('Save policy')
-    expect(api.setUserModelEntitlement)
-        .toHaveBeenCalledWith('person', { allowedModelIds: ['enabled-model'], dailyCallLimit: 0 })
+    expect(api.setUserModelEntitlement).toHaveBeenCalledWith(
+      'person', { allowedModelIds: ['enabled-model'], dailyCallLimit: 0, spendLimitUsd: null })
   })
 
   it('keeps an allowed id the catalog does not name, rather than dropping it', async () => {
-    const api = mockAdmin({ allowedModelIds: ['byok-model'], dailyCallLimit: 3 })
+    const api = mockAdmin({ allowedModelIds: ['byok-model'], dailyCallLimit: 3, spendLimitUsd: 20 })
     await open(api)
     expect(container.textContent).toContain("byok-model (not in the deployment's catalog)")
     expect(checkbox('byok-model').checked).toBe(true)
     expect(container.textContent).toContain('This account may run one model.')
-    expect(container.textContent).toContain('1 of 5 requests used today')
+    expect(container.textContent).toContain('Requests today')
+    expect(container.textContent).toContain('1 of 5')
     await click('Save policy')
-    expect(api.setUserModelEntitlement)
-        .toHaveBeenCalledWith('person', { allowedModelIds: ['byok-model'], dailyCallLimit: 3 })
+    expect(api.setUserModelEntitlement).toHaveBeenCalledWith(
+      'person', { allowedModelIds: ['byok-model'], dailyCallLimit: 3, spendLimitUsd: 20 })
   })
 
   it('requires confirmation before removing a policy, and says it is a grant', async () => {
-    const api = mockAdmin({ allowedModelIds: [], dailyCallLimit: 0 })
+    const api = mockAdmin({ allowedModelIds: [], dailyCallLimit: 0, spendLimitUsd: 0 })
     await open(api)
     await click('Remove this policy…')
     expect(api.setUserModelEntitlement).not.toHaveBeenCalled()
@@ -109,5 +113,32 @@ describe('AdminEntitlementsPanel', () => {
     await click('Remove policy')
     expect(api.setUserModelEntitlement).toHaveBeenCalledWith('person', null)
     expect(container.textContent).toContain('No per-user policy')
+  })
+
+  it('shows what is left of the allowance, and warns when it is nearly gone', async () => {
+    const api = mockAdmin({ allowedModelIds: ['enabled-model'], dailyCallLimit: 5, spendLimitUsd: 5 })
+    await open(api)
+    // $4.50 of $5: an admin should see the number and that it is close, without doing the sum.
+    expect(container.textContent).toContain('$4.50 of $5.00')
+    expect(container.textContent).toContain('nearly used up')
+    const meter = [...container.querySelectorAll('[role=meter]')]
+        .find(node => node.getAttribute('aria-label') === 'Spent of allowance')
+    expect(meter?.getAttribute('aria-valuenow')).toBe('90')
+  })
+
+  it('treats an empty allowance as no cap, not as zero', async () => {
+    const api = mockAdmin({ allowedModelIds: ['enabled-model'], dailyCallLimit: 5, spendLimitUsd: null })
+    await open(api)
+    expect(container.textContent).toContain('no cap')
+    // Raising it is the whole point, so a typed value must reach the server as a number.
+    const field = container.querySelector('#entitlement-spend') as HTMLInputElement
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!
+          .set!.call(field, '25.50')
+      field.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await click('Save policy')
+    expect(api.setUserModelEntitlement).toHaveBeenCalledWith(
+      'person', { allowedModelIds: ['enabled-model'], dailyCallLimit: 5, spendLimitUsd: 25.5 })
   })
 })
