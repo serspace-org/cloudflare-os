@@ -136,6 +136,7 @@ function PolicyEditor({ admin, userId, gatewayModels }: {
   const [message, setMessage] = useState('')
   const [failed, setFailed] = useState(false)
   const [restore, setRestore] = useState(false)
+  const [draftId, setDraftId] = useState('')
 
   useEffect(() => {
     let cancelled = false
@@ -208,10 +209,15 @@ function PolicyEditor({ admin, userId, gatewayModels }: {
           <p className="text-sm">
             {view.policy === null
               ? 'No per-user policy: this account keeps the deployment defaults.'
-              : 'An explicit per-user policy is assigned.'}
+              : view.policy.allowedModelIds.length === 0
+                ? 'No model is allowed: this account cannot run a model until one is added below.'
+                : `This account may run ${view.policy.allowedModelIds.length === 1
+                    ? 'one model' : `${view.policy.allowedModelIds.length} models`}.`}
           </p>
 
-          {view.policy !== null && (
+          {/* Only once a model is allowed is a request count meaningful: an account allowed
+            * nothing never reaches its cap. */}
+          {view.policy !== null && view.policy.allowedModelIds.length > 0 && (
             <p className="text-sm text-kumo-subtle">
               {view.usage.used} of {view.usage.limit} requests used today; the count resets at{' '}
               {new Date(view.usage.resetAt).toLocaleString()} (UTC midnight). One agent turn, and
@@ -226,8 +232,8 @@ function PolicyEditor({ admin, userId, gatewayModels }: {
             </legend>
             {offered.length === 0 && extra.length === 0 && (
               <p className="text-sm text-kumo-subtle">
-                This deployment offers no models of its own, so there is nothing to choose. An
-                account can still be capped, or denied every model by saving with none selected.
+                This deployment offers no catalog of its own, so there is nothing to tick. Add the
+                model by its ID below, or save with nothing allowed to deny every model.
               </p>
             )}
             {[...offered, ...extra].map((model) => (
@@ -244,6 +250,37 @@ function PolicyEditor({ admin, userId, gatewayModels }: {
                 <span className="break-all">{model.label}</span>
               </label>
             ))}
+
+            {/* A model the user added is not reported here (that is the audited user view's job),
+              * and a deployment outside AI Gateway mode has no catalog at all -- so an allowed
+              * model can always be named by its ID. assignModelEntitlement() refuses one the
+              * account cannot actually run. */}
+            <div className="pt-1">
+              <label htmlFor="entitlement-model-id" className="block text-sm font-medium mb-1">
+                Allow a model by ID
+              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  id="entitlement-model-id"
+                  aria-label="Model ID to allow"
+                  value={draftId}
+                  maxLength={200}
+                  placeholder="my-own-model"
+                  onChange={(event) => setDraftId(event.target.value)}
+                />
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={draftId.trim() === '' || ids.includes(draftId.trim())}
+                  onClick={() => {
+                    setIds((previous) => [...previous, draftId.trim()])
+                    setDraftId('')
+                  }}
+                >
+                  Add model
+                </Button>
+              </div>
+            </div>
 
             <div className="pt-2">
               <label htmlFor="entitlement-daily-cap" className="block text-sm font-medium mb-1">

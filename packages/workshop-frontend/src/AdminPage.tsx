@@ -512,6 +512,7 @@ export default function AdminPage() {
           { value: 'formats', label: 'Formats' },
           { value: 'models', label: 'Models' },
           { value: 'access', label: 'Access' },
+          { value: 'users', label: 'Users' },
           ...(auditSettings !== null ? [{ value: 'audit', label: 'Audit' }] : []),
           // Also listed while a requested Updates tab waits for the status, so it shows as selected.
           ...(activeTab === 'updates' || (updateStatus !== null && updateStatus !== 'pending')
@@ -641,9 +642,12 @@ export default function AdminPage() {
               />
             </div>
           </div>
-
-          <AdminEntitlementsPanel admin={admin.api} gatewayModels={gatewayModels} />
         </>
+      )}
+
+      {/* Per-user model access */}
+      {activeTab === 'users' && (
+        <AdminEntitlementsPanel admin={admin.api} gatewayModels={gatewayModels} />
       )}
 
       {/* Site name */}

@@ -71,8 +71,9 @@ describe('AdminEntitlementsPanel', () => {
     expect(api.setUserModelEntitlement)
         .toHaveBeenCalledWith('person', { allowedModelIds: [], dailyCallLimit: 0 })
     expect(container.textContent).toContain('Policy saved.')
-    expect(container.textContent).toContain('An explicit per-user policy is assigned.')
-    expect(container.textContent).toContain('1 of 5 requests used today')
+    // An account allowed nothing says so, and shows no request count: it never reaches its cap.
+    expect(container.textContent).toContain('No model is allowed')
+    expect(container.textContent).not.toContain('requests used today')
   })
 
   it("offers the deployment's enabled models and saves the chosen ones", async () => {
@@ -92,6 +93,8 @@ describe('AdminEntitlementsPanel', () => {
     await open(api)
     expect(container.textContent).toContain("byok-model (not in the deployment's catalog)")
     expect(checkbox('byok-model').checked).toBe(true)
+    expect(container.textContent).toContain('This account may run one model.')
+    expect(container.textContent).toContain('1 of 5 requests used today')
     await click('Save policy')
     expect(api.setUserModelEntitlement)
         .toHaveBeenCalledWith('person', { allowedModelIds: ['byok-model'], dailyCallLimit: 3 })
