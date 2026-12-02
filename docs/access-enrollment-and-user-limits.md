@@ -8,11 +8,13 @@ The public website request form only notifies the team. It does not create an OS
 
 ## User-level limits
 
-The Admin area's Access tab assigns each existing account a model entitlement:
+The Admin area's **Users** tab (`/admin?tab=users`) assigns each existing account a model entitlement:
 
 - an allowlist of model IDs, chosen from the models that account can run: the deployment's enabled catalog plus the account's own added models where the deployment allows user-added models;
-- a maximum number of model calls per UTC day, 0 to 1,000,000;
+- a maximum number of model requests per UTC day, 0 to 1,000,000;
 - current daily usage, with the UTC-midnight reset time.
+
+Where the deployment runs outside AI Gateway mode it has no catalog of its own, and every model is one a user added. The editor therefore also takes a model ID directly, so an allowlist can name one; `assignModelEntitlement()` still refuses an ID the account cannot run.
 
 A user entitlement cannot re-enable a model disabled for the deployment: every call re-resolves the model and re-checks its config, so a removed or reconfigured model stops working even when its ID stays allowed. Because the user owns what the ID of a model *they* added resolves to, a model named in their policy is no longer theirs to change: `addModel`, `updateModel` and `deleteModel` refuse an ID the account's own policy allows, so an allowed ID cannot be repointed at another provider or model.
 
@@ -30,6 +32,25 @@ What is checked against the allowlist but consumes nothing:
 - the automatic helper requests the user did not ask for: thread titles, gadget titles, and binding-name generation. Charging these would make the admin's number unreadable, since one message would spend several units.
 - deployment-admin actions (the Admin "test model" calls), reachable only by deployment admins, whom this feature does not cap.
 
+## Core team and public registrants
+
+Two populations reach this deployment, and they want different defaults:
+
+- **the core team**, who already have access today, a few of them deployment admins;
+- **people who ask for access from the public website**, whose request is reviewed and who are then added to the Cloudflare Access application (serspace-org/public-website#25 adds the request form; it notifies Slack and creates nothing).
+
+Both arrive through the *same* door. Approval is an Access-policy change, so a public registrant signs in by exactly the path a teammate does (`authenticateFromCfAccess`). The sign-up path therefore cannot tell them apart, and `DENY_NEW_ACCOUNT_MODELS` on its own does not either: it keys off *when* an account was created, not *who* it belongs to.
+
+That is enough for the population as it stands today — existing teammates predate the switch and keep deployment defaults, deployment admins are exempt — but it misplaces the next teammate to join, who is born denied like any registrant and has to be freed by hand. Worse, the only way to make an account unrestricted again is to remove its policy, which is a grant and is deliberately presented as one.
+
+What does separate the two populations is the **verified email domain** Access hands over. The proposed rule, still environment-driven so that a compromised admin session cannot widen it:
+
+- `DENY_NEW_ACCOUNT_MODELS=on` keeps its meaning: a new non-admin account is born with no model access;
+- a companion `NEW_ACCOUNT_TRUSTED_DOMAINS` (say `serspace.com`) exempts accounts whose verified id is in one of those domains, which are then created on deployment defaults like a deployment admin's;
+- an account created by any other path — a password sign-up, whose id is a username and has no domain at all — is never trusted, and is born denied.
+
+Two things this inherits rather than establishes. The domain rule is only as good as the Access policy behind it: it holds while that policy admits `@serspace.com` addresses through an identity provider that owns the domain, and not through, say, a one-time PIN sent to any address a visitor types. And approval still spans two systems with nothing joining them — Slack notifies, a human edits the Access policy, the OS creates the account on first sign-in, and an admin then assigns a policy in the Users tab. Nothing yet tells that admin a new registrant is waiting; surfacing accounts that hold a born-denied policy in the Users tab would close the loop without building a request queue.
+
 ## Accounts and defaults
 
 - Gated registration is opt-in per deployment, through the `DENY_NEW_ACCOUNT_MODELS` environment variable ("on" or "off", off while unset). It is an environment variable, beside `ADMINS`, so a compromised admin session cannot open registration.
@@ -40,6 +61,32 @@ What is checked against the allowlist but consumes nothing:
 - An admin can also explicitly clear a policy back to null ("Restore legacy defaults"). Clearing leaves the account **unrestricted** — for a born-denied account there are no legacy defaults to restore, so this one confirmed, audited action grants full model access. Treat it as a grant, not as a neutral reset.
 - A turn in a shared workspace is charged to the workspace owner's policy and quota, not the collaborating sender's: the workspace's model usage belongs to its owner. Binding calls are charged to the account that minted the binding.
 
+## What the Users tab looks like
+
+Captured from the running app with `DENY_NEW_ACCOUNT_MODELS=on` and four seeded accounts.
+
+The tab, before any search, and the account list a search returns — deployment admins marked, since this feature never caps them:
+
+![The Users tab of the admin page, before any search](images/per-user-model-access-tab.png)
+
+![The same panel listing four accounts](images/per-user-model-access-search.png)
+
+An account that gated registration created with no model access. It says so, and shows no request count: an account allowed nothing never reaches a cap.
+
+![The policy editor for an account allowed no model](images/per-user-model-access-denied.png)
+
+The same account once an admin allows a model and caps it. The usage line names the local reset time and the UTC midnight behind it, and says what spends a request.
+
+![The policy editor after saving one allowed model and a cap of 200 a day](images/per-user-model-access-assigned.png)
+
+Removing a policy is a grant, not a reset, and the confirmation says so:
+
+![The removal confirmation, warning that removal leaves the account unrestricted](images/per-user-model-access-remove.png)
+
+The same screen in dark mode, from the Kumo tokens, with no colours of its own:
+
+![The Users tab in dark mode](images/per-user-model-access-dark.png)
+
 ## Authority and audit
 
 Only deployment admins (the existing superadmin authority) can search users for entitlement management, read a policy, or change one; the server re-checks the actor inside the user's Durable Object, not only in the Admin facade. User IDs resolve to existing accounts only. Every policy change is written to the deployment admin audit log before it takes effect, and a change whose audit record cannot be written is refused. A policy reaches storage only through `assignModelEntitlement()`; there is deliberately no unaudited setter beside it.
@@ -49,7 +96,7 @@ Only deployment admins (the existing superadmin authority) can search users for 
 ## Rollout
 
 1. Merge and deploy the OS-side entitlement support while leaving website PR #25 unmerged. Set `DENY_NEW_ACCOUNT_MODELS=on` in the deployment that wants gated registration; leaving it unset changes nothing for an existing deployment.
-2. In Cloudflare Zero Trust, keep the current application protected and add approved emails to its existing allow policy. Do not add an `Everyone`/bypass policy.
+2. In Cloudflare Zero Trust, keep the current application protected and add approved emails to its existing allow policy. Do not add an `Everyone`/bypass policy, and keep the policy's identity providers ones that own the domains `NEW_ACCOUNT_TRUSTED_DOMAINS` would trust (see "Core team and public registrants").
 3. Enable signups in the OS Admin page so Access-approved users can provision on first sign-in.
 4. Assign a model allowlist and daily-call cap in OS Admin before the user makes model calls.
 5. Merge/deploy the website request-form PR and verify that a request reaches the review channel but does not itself grant OS access.
