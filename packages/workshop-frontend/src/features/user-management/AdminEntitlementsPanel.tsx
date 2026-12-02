@@ -213,10 +213,10 @@ function PolicyEditor({ admin, userId, gatewayModels }: {
 
           {view.policy !== null && (
             <p className="text-sm text-kumo-subtle">
-              {view.usage.used} of {view.usage.limit} requests used today; resets at{' '}
-              {new Date(view.usage.resetAt).toLocaleString()}. One agent turn, and each call a
-              gadget makes through a model binding, counts as one. Chat titles and other automatic
-              requests are not counted.
+              {view.usage.used} of {view.usage.limit} requests used today; the count resets at{' '}
+              {new Date(view.usage.resetAt).toLocaleString()} (UTC midnight). One agent turn, and
+              each call a gadget makes through a model binding, counts as one. Chat titles and
+              other automatic requests are not counted.
             </p>
           )}
 
@@ -245,19 +245,21 @@ function PolicyEditor({ admin, userId, gatewayModels }: {
               </label>
             ))}
 
-            <label className="block text-sm font-medium pt-2">
-              Model requests per UTC day
+            <div className="pt-2">
+              <label htmlFor="entitlement-daily-cap" className="block text-sm font-medium mb-1">
+                Model requests per day
+              </label>
               <Input
+                id="entitlement-daily-cap"
                 aria-label="Daily model request cap"
                 type="number"
                 min="0"
                 max={String(MAX_DAILY_CALLS)}
                 step="1"
                 value={limit}
-                className="mt-1"
                 onChange={(event) => setLimit(event.target.value)}
               />
-            </label>
+            </div>
 
             <div className="flex items-center justify-end gap-2 pt-2">
               <Button variant="primary" size="sm" loading={busy} onClick={() => void save()}>
@@ -266,16 +268,19 @@ function PolicyEditor({ admin, userId, gatewayModels }: {
             </div>
           </fieldset>
 
-          <Button
-            variant="ghost"
-            size="sm"
-            disabled={busy}
-            onClick={() => setRestore(!restore)}
-          >
-            Remove this policy…
-          </Button>
+          {/* Only an account that has a policy has one to remove. */}
+          {view.policy !== null && (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={busy}
+              onClick={() => setRestore(!restore)}
+            >
+              Remove this policy…
+            </Button>
+          )}
 
-          {restore && (
+          {view.policy !== null && restore && (
             <div role="group" aria-label="Confirm removal" className="space-y-2">
               <p className="text-sm text-kumo-subtle">
                 Removing the policy leaves this account <strong>unrestricted</strong> — the state of
