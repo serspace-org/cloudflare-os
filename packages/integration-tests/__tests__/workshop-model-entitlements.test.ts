@@ -58,18 +58,32 @@ async function openSession(prefix: string) {
   });
 }
 
+/**
+ * The opaque handle the admin API addresses an account by. An admin finds it the way the account
+ * list does -- from listUsers() -- rather than deriving it, which is the point of it: nothing
+ * outside the deployment can turn an email address into one.
+ */
+async function tokenFor(username: string): Promise<string> {
+  const { users } = await admin.listUsers({ query: username });
+  const row = users.find(user => user.id === username);
+  if (!row) throw new Error(`No account listed for "${username}"`);
+  return row.token;
+}
+
 it("denies a gated account every model until an admin assigns a policy", async () => {
   await using session = await openSession("entitled");
-  const userId = session.username;
+  const token = await tokenFor(session.username);
 
-  // Born denied: the account cannot run even the model it added itself.
-  expect(await admin.getUserModelEntitlement(userId))
-      .toMatchObject({ policy: { allowedModelIds: [], dailyCallLimit: 0 } });
+  // Born denied: the account cannot run even the model it added itself, and no allowance either.
+  expect(await admin.getUserModelEntitlement(token)).toMatchObject({
+    user: { id: session.username, isAdmin: false, token },
+    policy: { allowedModelIds: [], dailyCallLimit: 0, spendLimitUsd: 0 },
+  });
   await expect(session.runTurn("Hello.")).rejects.toThrow(/not enabled for your account/);
 
-  // The admin assigns the model and a cap of one request a day.
-  await admin.setUserModelEntitlement(userId,
-      { allowedModelIds: [SCRIPTED_MODEL_ID], dailyCallLimit: 1 });
+  // The admin assigns the model, a cap of one request a day, and an allowance to spend.
+  await admin.setUserModelEntitlement(token,
+      { allowedModelIds: [SCRIPTED_MODEL_ID], dailyCallLimit: 1, spendLimitUsd: 10 });
 
   const allowed = await session.runTurn("Hello.");
   expect(allowed.outcome).toEqual({ status: "completed" });
@@ -77,14 +91,32 @@ it("denies a gated account every model until an admin assigns a policy", async (
   // The cap is spent, so the next turn ends as a usage limit rather than an error.
   const refused = await session.runTurn("Again.");
   expect(refused.outcome).toMatchObject({ status: "error", code: "usage_limit" });
-  expect(await admin.getUserModelEntitlement(userId))
-      .toMatchObject({ usage: { used: 1, limit: 1, remaining: 0 } });
+  // The admin sees the request counted, and the tokens the mock model reported behind it.
+  const after = await admin.getUserModelEntitlement(token);
+  expect(after).toMatchObject({ usage: { used: 1, limit: 1, remaining: 0 } });
+  expect(after.usage.requests).toBeGreaterThan(0);
+  expect(after.usage.inputTokens + after.usage.outputTokens).toBeGreaterThan(0);
+
+  // And the account reads the same figures about itself, over a session of its own and with no
+  // admin capability anywhere in it.
+  {
+    using publicApi = connect(harness.url);
+    using own = await logIn(publicApi, session.username);
+    expect(await own.getAdminApi()).toBeNull();
+    expect(await own.getOwnModelUsage())
+        .toMatchObject({ used: after.usage.used, requests: after.usage.requests });
+  }
+
+  // Raising the limits is the lever: the same account runs again once it has room.
+  await admin.setUserModelEntitlement(token,
+      { allowedModelIds: [SCRIPTED_MODEL_ID], dailyCallLimit: 5, spendLimitUsd: 10 });
+  expect((await session.runTurn("Once more.")).outcome).toEqual({ status: "completed" });
 });
 
 it("refuses to let a gated user repoint a model their policy allows", async () => {
   await using session = await openSession("repoint");
-  await admin.setUserModelEntitlement(session.username,
-      { allowedModelIds: [SCRIPTED_MODEL_ID], dailyCallLimit: 5 });
+  await admin.setUserModelEntitlement(await tokenFor(session.username),
+      { allowedModelIds: [SCRIPTED_MODEL_ID], dailyCallLimit: 5, spendLimitUsd: null });
 
   // The allowlist names an id, and this model is one the user added -- so without the guard they
   // could delete it and re-add the same id pointing anywhere. Reached over a session of the
@@ -96,9 +128,16 @@ it("refuses to let a gated user repoint a model their policy allows", async () =
 
 it("refuses an admin a policy naming a model the account cannot run", async () => {
   await using session = await openSession("unknownmodel");
-  await expect(admin.setUserModelEntitlement(session.username,
-      { allowedModelIds: ["no-such-model"], dailyCallLimit: 1 }))
+  await expect(admin.setUserModelEntitlement(await tokenFor(session.username),
+      { allowedModelIds: ["no-such-model"], dailyCallLimit: 1, spendLimitUsd: null }))
       .rejects.toThrow(/unavailable to this account/);
+});
+
+it("refuses a handle that names no account, however it is malformed", async () => {
+  // The same answer either way, so probing cannot tell a real handle from an invented one.
+  for (const handle of ["", "not-a-handle", "f".repeat(64)]) {
+    await expect(admin.getUserModelEntitlement(handle)).rejects.toThrow();
+  }
 });
 
 it("offers no entitlement API to an ordinary user", async () => {
