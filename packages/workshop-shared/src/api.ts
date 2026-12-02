@@ -2051,6 +2051,17 @@ export type AdminUserRecord = UserDirectoryRecord & {
   isAdmin: boolean;
 };
 
+/** Per-user policy. Null means legacy deployment defaults; an empty list denies all models. */
+export type UserModelEntitlement = {
+  allowedModelIds: string[];
+  dailyCallLimit: number;
+};
+
+export type AdminUserEntitlementView = {
+  policy: UserModelEntitlement | null;
+  models: AiChatAuthorInfo[];
+};
+
 /** Options for AdminApi.listUsers(). */
 export type AdminUserQuery = {
   /** Only users whose id or display name contains this, case-insensitively. At most 1000
@@ -2221,7 +2232,7 @@ export const ADMIN_SETTING_METHODS = [
   "setUpdateChecksEnabled", "setUpdateCheckIntervalMinutes", "setUpdateMinimumAgeHours",
   "setUpdateNoticeSnoozeHours", "setRestrictedWebFetchHosts", "setRestrictedWebFetchApprovals",
   "setAdminWorkspaceAccess", "setAdminAuditRetentionDays", "setGatewayProviderOrder",
-  "setGatewayModelOrder", "setSnapshotSharingEnabled",
+  "setGatewayModelOrder", "setSnapshotSharingEnabled", "setUserModelEntitlement",
 ] as const satisfies readonly (keyof AdminApi)[];
 
 /** One of ADMIN_SETTING_METHODS. */
@@ -2860,6 +2871,12 @@ export interface AdminApi {
    * is not a whole number from 1 to ADMIN_LIST_MAX_LIMIT.
    */
   listUsers(options?: AdminUserQuery): Promise<AdminUserPage>;
+
+  /** Deployment-admin-only policy and available models for an existing account. */
+  getUserModelEntitlement(userId: string): Promise<AdminUserEntitlementView>;
+
+  /** Audited assignment; null explicitly restores legacy defaults, not deny-all. */
+  setUserModelEntitlement(userId: string, policy: UserModelEntitlement | null): Promise<void>;
 
   /**
    * One page of the deployment's workspaces, in id order: every workspace opened since the

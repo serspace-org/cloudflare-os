@@ -39,6 +39,8 @@ import type { AdminViewTerms } from "./admin-access.js";
 import { openAdminUserView } from "./admin-user-view.js";
 import { UserSubscriptions } from "./user-subscriptions.js";
 import { sanitizeModelEntitlement } from "./model-entitlement.js";
+import { isDeploymentAdmin } from "./auth/config.js";
+import { adminAccessPolicy, adminSettingChange, type AdminSettingActor } from "./admin-access.js";
 
 const logger = createWorkshopLogger("workshop.user");
 
@@ -1741,6 +1743,38 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     record.creditsRemaining = undefined;
     record.creditsUpdatedAt = undefined;
     this.storage.cloudflareBilling.put(record);
+  }
+
+  private entitlementMutationTail: Promise<void> = Promise.resolve();
+
+  /** Internal admin entrypoint. Serializes audit-before-write across concurrent admin sessions. */
+  async assignModelEntitlement(policy: UserModelEntitlement | null, actor: AdminSettingActor): Promise<void> {
+    const next = sanitizeModelEntitlement(policy);
+    const apply = async () => {
+      if (!isDeploymentAdmin(this.env, actor.admin) || actor.method !== "setUserModelEntitlement") {
+        throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.notAdmin);
+      }
+      if (!this.storage.created.get()) {
+        throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.userNotFound);
+      }
+      if (next !== null) {
+        const models = [...await this.listModels("language"), ...await this.listModels("decision")];
+        if (next.allowedModelIds.some(id => !models.some(model => model.id === id))) {
+          throw new Error("The policy names a model unavailable to this account.");
+        }
+      }
+      const change = adminSettingChange("userModelEntitlement", this.storage.profile.get().id,
+          this.storage.modelEntitlement.get(), next);
+      if (!change) return;
+      const config = await this.adminSettings.getByName("").committedAdminConfig();
+      await this.ctx.exports.AdminAuditDurableObject.getByName("").append({
+        ...actor, kind: "setting", at: new Date(), changes: [change],
+      }, adminAccessPolicy(config, this.env).retentionDays);
+      this.storage.modelEntitlement.put(next);
+    };
+    const pending = this.entitlementMutationTail.then(apply);
+    this.entitlementMutationTail = pending.catch(() => {});
+    await pending;
   }
 
   /** Read the deployment-admin-assigned model allowlist and daily quota. */

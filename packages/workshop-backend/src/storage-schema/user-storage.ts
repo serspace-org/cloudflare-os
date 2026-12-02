@@ -251,12 +251,8 @@ type OutputRecord = WorkspaceOutputEntry & {
 };
 
 /** Per-account model policy; distinct from the optional Cloudflare free-tier billing state. */
-export type UserModelEntitlement = {
-  /** Model IDs the deployment admin has approved for this account. */
-  allowedModelIds: string[];
-  /** Maximum model requests per UTC day. */
-  dailyCallLimit: number;
-};
+export type { UserModelEntitlement } from "@gadgets/workshop-shared/api";
+import type { UserModelEntitlement } from "@gadgets/workshop-shared/api";
 
 /**
  * AI Gateway billing state for the optional top-up flow. OAuth tokens live in the connected

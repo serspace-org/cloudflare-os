@@ -1,4 +1,5 @@
 import { ADMIN_ACCESS_ERROR_CODES, AdminApi, AdminAuditPage, AdminAuditQuery, AdminAuditStats, AdminAuditStatsQuery, AdminFormat, AdminFormatPatch, AdminInspectOptions, AdminModel, AdminResourceVendor, AdminSettingChange, AdminSettingMethod, AdminSettingsView, AdminUserPage, AdminUserQuery, AdminUserView, AdminVia, AdminWorkspaceAccess, AdminWorkspacePage, AdminWorkspaceQuery, AdminWorkspaceView, AdminWriteAction, AdminWriteArgs, AiModelConfig, AiModelProvider, AmbientGatekeeperMode, BannerColor, BlueprintPublicInfo, DeploymentUpdateStatus, GatewayModel, GatewayModelLevelTest, GatewayModelMode, GatewayModelSettings, GatewayModelTest, MAX_ADMIN_AUDIT_RETENTION_DAYS, MAX_ANNOUNCEMENT_LENGTH, MAX_INSTANCE_INSTRUCTIONS_LENGTH, MAX_SITE_NAME_LENGTH, MAX_UPDATE_CHECK_INTERVAL_MINUTES, MAX_UPDATE_HOURS, ReasoningLevel, SUGGESTED_MODELS, createAdminAccessError, getAdminAccessErrorCode, isAdminWorkspaceAccess, isAmbientGatekeeperMode, isBannerColor, isHexColor } from '@gadgets/workshop-shared/api';
+import type { UserModelEntitlement, AdminUserEntitlementView } from '@gadgets/workshop-shared/api';
 import { GatekeeperVendor, getResourceTypeId, findResourceType } from '@gadgets/workshop-shared/gatekeeper';
 import { DurableObject } from 'cloudflare:workers';
 import { RpcTarget, type RpcStub } from 'capnweb';
@@ -1533,6 +1534,28 @@ export class AdminApiImpl extends RpcTarget implements AdminApi {
         { query: options.query, cursor: options.cursor, limit });
     let page = users.map(user => ({ ...user, isAdmin: isDeploymentAdmin(this.env, user.id) }));
     return nextCursor === undefined ? { users: page } : { users: page, nextCursor };
+  }
+
+  async getUserModelEntitlement(userId: string): Promise<AdminUserEntitlementView> {
+    if (!isDeploymentAdmin(this.env, this.adminUserId)) {
+      throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.notAdmin);
+    }
+    const user = this.users.getByName(userId);
+    if (!userId || !await user.whoamiIfExists()) {
+      throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.userNotFound);
+    }
+    return {
+      policy: await user.getModelEntitlement(),
+      models: [...await user.listModels("language"), ...await user.listModels("decision")],
+    };
+  }
+
+  async setUserModelEntitlement(userId: string, policy: UserModelEntitlement | null): Promise<void> {
+    if (!isDeploymentAdmin(this.env, this.adminUserId)) {
+      throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.notAdmin);
+    }
+    if (!userId) throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.userNotFound);
+    await this.users.getByName(userId).assignModelEntitlement(policy, this.#actor("setUserModelEntitlement"));
   }
 
   async listWorkspaces(options: AdminWorkspaceQuery = {}): Promise<AdminWorkspacePage> {
