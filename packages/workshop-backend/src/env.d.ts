@@ -37,12 +37,8 @@ declare global {
       // variable for the reason the two above are, and a bound of its own, which
       // ADMIN_WORKSPACE_ACCESS_MAX does not limit.
       ADMIN_WORKSPACE_WRITES?: string;
-      // Whether a new non-admin account is created with no model access, waiting for an admin to
-      // assign it a per-user policy (see denyNewAccountModels()): "on" gates registration, and
-      // unset, blank, "off" or anything else leaves new accounts on deployment defaults. An
-      // environment variable for the reason the three above are -- a compromised admin session
-      // must not be able to open registration -- but note that this one fails to "off", since a
-      // deployment that never configured per-user limits must keep creating usable accounts.
+      // New non-admin accounts start with no model access by default. Only explicit "off"
+      // opts out; unset, blank, "on" and invalid values keep registration restricted.
       DENY_NEW_ACCOUNT_MODELS?: string;
 
       // Workers AI binding (injected by generate-wrangler-prod / run-dev-server; not in base wrangler.jsonc).

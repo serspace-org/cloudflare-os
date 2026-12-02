@@ -166,15 +166,14 @@ describe("per-user model quota consumption", () => {
 });
 
 describe("DENY_NEW_ACCOUNT_MODELS", () => {
-  // The switch is off in this suite's bindings, as it is on a deployment that does not manage
-  // per-user limits; `gated` turns it on for one sign-up. Turning it on globally would deny every
-  // account the rest of the suites create a model they added themselves.
+  // Other suites explicitly opt out; remove that override to exercise production defaults.
   async function gated<T>(body: () => Promise<T>): Promise<T> {
-    (env as Record<string, unknown>).DENY_NEW_ACCOUNT_MODELS = "on";
+    const previous = env.DENY_NEW_ACCOUNT_MODELS;
+    delete (env as Record<string, unknown>).DENY_NEW_ACCOUNT_MODELS;
     try {
       return await body();
     } finally {
-      delete (env as Record<string, unknown>).DENY_NEW_ACCOUNT_MODELS;
+      (env as Record<string, unknown>).DENY_NEW_ACCOUNT_MODELS = previous;
     }
   }
 
@@ -191,7 +190,7 @@ describe("DENY_NEW_ACCOUNT_MODELS", () => {
     });
   });
 
-  it("denies a new non-admin account while it is on, and never an admin", async () => {
+  it("denies a new non-admin account by default, and never an admin", async () => {
     await gated(async () => {
       const person = env.TEST_USER.getByName(`entitlement-person-${crypto.randomUUID()}`);
       await runInDurableObject(person, async user => {
@@ -207,7 +206,7 @@ describe("DENY_NEW_ACCOUNT_MODELS", () => {
     });
   });
 
-  it("denies a first Access sign-in of a non-admin while it is on, not an admin's", async () => {
+  it("denies a first Access sign-in of a non-admin by default, not an admin's", async () => {
     await gated(async () => {
       const person = env.TEST_USER.getByName(`entitlement-access-${crypto.randomUUID()}`);
       await runInDurableObject(person, async user => {
@@ -223,17 +222,31 @@ describe("DENY_NEW_ACCOUNT_MODELS", () => {
     });
   });
 
-  it("keeps deployment defaults for a value that is neither on nor off", async () => {
+  it("does not retrofit an existing Access account when the default becomes restricted", async () => {
+    const person = env.TEST_USER.getByName(`entitlement-existing-${crypto.randomUUID()}`);
+    await runInDurableObject(person, async user => {
+      await user.authenticateFromCfAccess("person@example.test", true);
+      expect(user.getModelEntitlement()).toBeNull();
+    });
+    await gated(async () => {
+      await runInDurableObject(person, async user => {
+        await user.authenticateFromCfAccess("person@example.test", true);
+        expect(user.getModelEntitlement()).toBeNull();
+      });
+    });
+  });
+
+  it("restricts new accounts for a value that is neither on nor off", async () => {
     (env as Record<string, unknown>).DENY_NEW_ACCOUNT_MODELS = "true";
     try {
       const person = env.TEST_USER.getByName(`entitlement-bogus-${crypto.randomUUID()}`);
       await runInDurableObject(person, async user => {
         await user.createAccount("person@example.test", "Person", new Uint8Array([1, 2, 3]));
-        // Fails to the less restrictive setting on purpose: see denyNewAccountModels().
-        expect(user.getModelEntitlement()).toBeNull();
+        expect(user.getModelEntitlement())
+            .toEqual({ allowedModelIds: [], dailyCallLimit: 0, spendLimitUsd: 0 });
       });
     } finally {
-      delete (env as Record<string, unknown>).DENY_NEW_ACCOUNT_MODELS;
+      (env as Record<string, unknown>).DENY_NEW_ACCOUNT_MODELS = "off";
     }
   });
 });

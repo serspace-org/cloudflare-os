@@ -8,32 +8,25 @@ const logger = createWorkshopLogger("workshop.model-entitlement");
 const reportedInvalidDenial = new Set<unknown>();
 
 /**
- * Whether a new non-admin account is created with no model access, waiting for an admin to assign
- * it a policy (DENY_NEW_ACCOUNT_MODELS, "on" or "off", off while unset).
- *
- * Env-driven, beside ADMINS, so a compromised admin session cannot turn gated registration off.
- *
- * Note which way this one fails: unlike the admin bounds in admin-access.ts, an unrecognised value
- * leaves it **off**, the less restrictive setting. On a deployment that never configured per-user
- * limits -- which is every deployment by default, and the whole integration suite -- failing to
- * "on" would deny every new sign-up a model they themselves added, with no admin to appeal to. The
- * restriction that must fail closed is the policy itself, and an assigned policy does.
+ * New non-admin accounts start with no model access unless the deployment explicitly sets
+ * DENY_NEW_ACCOUNT_MODELS=off. Existing accounts retain their stored policy.
+ * Env-driven so an admin session cannot change registration defaults.
  */
 export function denyNewAccountModels(env: Cloudflare.Env): boolean {
   const raw: unknown = env.DENY_NEW_ACCOUNT_MODELS;
   // Never String(raw): that reads a JSON binding of ["on"] as "on" and of [] as blank, and throws
   // for an object whose toString is not a function.
   const value = typeof raw === "string" ? raw.trim().toLowerCase() : undefined;
-  if (raw === undefined || raw === null || value === "" || value === "off") return false;
-  if (value === "on") return true;
+  if (value === "off") return false;
+  if (raw === undefined || raw === null || value === "" || value === "on") return true;
 
   if (!reportedInvalidDenial.has(raw)) {
     reportedInvalidDenial.add(raw);
     logger.error(
-        "DENY_NEW_ACCOUNT_MODELS is not on or off, so new accounts keep deployment defaults",
+        "DENY_NEW_ACCOUNT_MODELS is not on or off, so new accounts start with no model access",
         { event: "model.entitlement.config.invalid" });
   }
-  return false;
+  return true;
 }
 
 /** Bounds on a stored policy, not default grants or a deployment's usage allowance. */

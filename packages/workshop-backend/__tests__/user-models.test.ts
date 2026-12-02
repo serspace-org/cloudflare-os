@@ -4,7 +4,7 @@ import { runInDurableObject } from "cloudflare:test";
 import type { AiModelConfig } from "@gadgets/workshop-shared/api";
 import { serializeAdminConfig } from "../src/admin-config.js";
 import { DEFAULT_ADMIN_CONFIG, type AdminConfig } from "../src/storage-schema/admin-settings-storage.js";
-import type { UserAiModelRecord } from "../src/storage-schema/user-storage.js";
+import { makeUserStorage, type UserAiModelRecord } from "../src/storage-schema/user-storage.js";
 import type { UserDurableObject } from "../src/user.js";
 
 declare module "cloudflare:workers" {
@@ -173,10 +173,10 @@ describe("UserDurableObject gateway model modes", () => {
 
   // Every call runs in one invocation, since the gateway env is only overridden on this instance.
   // `config` is the deployment's admin config, which gateway models are read through.
-  function inGatewayUser<T>(f: (user: UserDurableObject) => Promise<T>,
+  function inGatewayUser<T>(f: (user: UserDurableObject, storage: ReturnType<typeof makeUserStorage>) => Promise<T>,
                             config: Partial<AdminConfig> = {}) {
     const stub = env.TEST_USER.getByName(`user-models-${++userCounter}`);
-    return runInDurableObject(stub, async user => {
+    return runInDurableObject(stub, async (user, ctx) => {
       const impl = user as unknown as { env: Cloudflare.Env };
       const original = impl.env;
       impl.env = {
@@ -190,7 +190,7 @@ describe("UserDurableObject gateway model modes", () => {
         } as unknown as KVNamespace,
       };
       try {
-        return await f(user);
+        return await f(user, makeUserStorage(ctx.storage));
       } finally {
         impl.env = original;
       }
@@ -453,6 +453,22 @@ describe("UserDurableObject gateway model modes", () => {
           .toBe("Claude Haiku 4.5");
     }, DISABLED));
   });
+
+  it("intersects entitlements with deployment modes for language and decision pickers", () =>
+    inGatewayUser(async (user, storage) => {
+      storage.modelEntitlement.put({
+        allowedModelIds: [ENABLED_ID, "claude-haiku-4-5", "@cf/cloudflare/clef"], dailyCallLimit: 10,
+      });
+      // Entitlement cannot restore a deployment-disabled model, even with user models disabled.
+      expect(await listedIds(user)).toEqual(["claude-haiku-4-5"]);
+      expect((await user.listModels("decision")).map(model => model.id)).toEqual(["@cf/cloudflare/clef"]);
+      storage.modelEntitlement.put({ allowedModelIds: [], dailyCallLimit: 0 });
+      expect(await user.listModels()).toEqual([]);
+      expect(await user.listModels("decision")).toEqual([]);
+    }, {
+      modelModes: { [ENABLED_ID]: "disabled", "claude-haiku-4-5": "enabled" },
+      addedProviders: ["cloudflare"], userModelsEnabled: false,
+    }));
 
   // Chats and spawners take the language models, which no decision model can serve.
   it("lists decision models apart from language models", () => inGatewayUser(async user => {

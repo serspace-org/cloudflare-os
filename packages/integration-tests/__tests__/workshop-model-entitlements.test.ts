@@ -26,7 +26,7 @@ beforeAll(async () => {
   harness = await startHarness({
     gatekeepers: [],
     patchWorkshop: config => {
-      config.vars = { ...config.vars, ADMINS: [ADMIN_USERNAME], DENY_NEW_ACCOUNT_MODELS: "on" };
+      delete config.vars!.DENY_NEW_ACCOUNT_MODELS;
     },
   });
   const publicApi = connect(harness.url);
@@ -74,6 +74,10 @@ it("denies a gated account every model until an admin assigns a policy", async (
   await using session = await openSession("entitled");
   const token = await tokenFor(session.username);
 
+  using publicApi = connect(harness.url);
+  using own = await logIn(publicApi, session.username);
+  expect(await own.listModels()).toEqual([]);
+
   // Born denied: the account cannot run even the model it added itself, and no allowance either.
   expect(await admin.getUserModelEntitlement(token)).toMatchObject({
     user: { id: session.username, isAdmin: false, token },
@@ -85,6 +89,7 @@ it("denies a gated account every model until an admin assigns a policy", async (
   await admin.setUserModelEntitlement(token,
       { allowedModelIds: [SCRIPTED_MODEL_ID], dailyCallLimit: 1, spendLimitUsd: 10 });
 
+  expect((await own.listModels()).map(model => model.id)).toEqual([SCRIPTED_MODEL_ID]);
   const allowed = await session.runTurn("Hello.");
   expect(allowed.outcome).toEqual({ status: "completed" });
 
@@ -111,6 +116,10 @@ it("denies a gated account every model until an admin assigns a policy", async (
   await admin.setUserModelEntitlement(token,
       { allowedModelIds: [SCRIPTED_MODEL_ID], dailyCallLimit: 5, spendLimitUsd: 10 });
   expect((await session.runTurn("Once more.")).outcome).toEqual({ status: "completed" });
+
+  await admin.setUserModelEntitlement(token, null);
+  expect((await own.listModels()).map(model => model.id)).toEqual([SCRIPTED_MODEL_ID]);
+  expect((await session.runTurn("Without a per-user cap.")).outcome).toEqual({ status: "completed" });
 });
 
 it("refuses to let a gated user repoint a model their policy allows", async () => {

@@ -91,6 +91,8 @@ export default defineConfig({
           PUBLIC_BASE_URL: 'https://workshop.example/',
           // The deployment admin of the admin-view suites.
           ADMINS: ['deployment-admin@example.test'],
+          // General suites model unrestricted accounts; signup-policy tests exercise the default.
+          DENY_NEW_ACCOUNT_MODELS: 'off',
           ...process.env.FAST_CHECK_SEED ? { FAST_CHECK_SEED: process.env.FAST_CHECK_SEED } : {},
         },
         // The overseer loads gadget code through this, so a test can run a real gadget facet.

@@ -1568,6 +1568,13 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   }
 
   async listModels(kind: ModelKind = "language"): Promise<AiChatAuthorInfo[]> {
+    const models = await this.#listAvailableModels(kind);
+    const policy = this.storage.modelEntitlement.get();
+    return policy === null ? models : models.filter(model => policy.allowedModelIds.includes(model.id));
+  }
+
+  // Policy assignment needs the full catalog, including models the current policy denies.
+  async #listAvailableModels(kind: ModelKind): Promise<AiChatAuthorInfo[]> {
     let models = await getGatewayModels(this.env);
     let result: AiChatAuthorInfo[] = [];
 
@@ -1764,7 +1771,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
         throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.userNotFound);
       }
       if (next !== null && next.allowedModelIds.length > 0) {
-        const models = [...await this.listModels("language"), ...await this.listModels("decision")];
+        const models = [...await this.#listAvailableModels("language"), ...await this.#listAvailableModels("decision")];
         if (next.allowedModelIds.some(id => !models.some(model => model.id === id))) {
           throw new Error("The policy names a model unavailable to this account.");
         }
@@ -1892,9 +1899,8 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   }
 
   /**
-   * Where the deployment gates registration (DENY_NEW_ACCOUNT_MODELS), a new non-admin account is
-   * created with no model access until an admin assigns it a policy. Off by default, so a
-   * deployment that does not manage per-user limits creates accounts exactly as it did before.
+   * A new non-admin account starts with no model access until an admin assigns or clears its
+   * policy. A deployment may explicitly opt out with DENY_NEW_ACCOUNT_MODELS=off.
    * Existing accounts are never migrated either way.
    */
   private initializeModelEntitlement(userId: string): void {

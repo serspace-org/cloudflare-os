@@ -122,6 +122,8 @@ function workshopConfig(
   config.vars = {
     ...config.vars, ADMINS: [ADMIN_USERNAME], PUBLIC_BASE_URL: "http://workshop.test",
     WORKSHOP_ENVIRONMENT: "test",
+    // General scenarios use unrestricted accounts; entitlement tests remove this opt-out.
+    DENY_NEW_ACCOUNT_MODELS: "off",
   };
 
   // Most integration tests need no Gadget execution. Keep the loader only for tests that exercise

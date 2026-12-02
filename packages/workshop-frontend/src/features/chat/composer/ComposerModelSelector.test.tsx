@@ -23,13 +23,13 @@ afterEach(() => {
   container = null;
 });
 
-function render(selectedModel: SelectedModel, loading = false): HTMLDivElement {
+function render(selectedModel: SelectedModel, loading = false, offeredModels = models): HTMLDivElement {
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
   act(() => root!.render(
     <ComposerModelSelector
-      models={models}
+      models={offeredModels}
       selectedModel={selectedModel}
       loading={loading}
       onModelChange={() => {}}
@@ -70,4 +70,14 @@ describe("ComposerModelSelector", () => {
   it("shows \"No agent\" once the models have loaded and none is selected", () => {
     expect(renderTriggerLabel(null)).toBe("No agent");
   });
+  it("explains how to get model access when none are offered, while retaining No agent", async () => {
+    const rendered = render(null, false, []);
+    await act(async () => {
+      rendered.querySelector<HTMLButtonElement>('[aria-label="Select model"]')!.click();
+    });
+    expect(document.body.textContent).toContain("Ask an administrator to enable model access.");
+    expect(document.body.textContent).toContain("No agent");
+    expect(document.body.textContent).not.toContain("Claude Opus 5.5");
+  });
+
 });

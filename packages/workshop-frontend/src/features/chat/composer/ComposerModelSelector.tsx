@@ -64,6 +64,13 @@ export const ComposerModelSelector = ({
         }
       />
       <DropdownMenu.Content className="themed-floating-shadow-lg !z-[1100] !min-w-[190px] rounded-2xl border border-kumo-line/70 bg-kumo-base p-1">
+        {!loading && models.length === 0 && (
+          <DropdownMenu.Group>
+            <DropdownMenu.Label className="max-w-64 whitespace-normal px-2 py-1.5 text-xs text-kumo-subtle">
+              Ask an administrator to enable model access.
+            </DropdownMenu.Label>
+          </DropdownMenu.Group>
+        )}
         {models.map((model) => {
           const active = selectedModel?.id === model.id;
           return (

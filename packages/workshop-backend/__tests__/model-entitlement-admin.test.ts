@@ -38,4 +38,27 @@ describe("admin entitlement assignment", () => {
           .toEqual({ allowedModelIds: [], dailyCallLimit: 0, spendLimitUsd: null });
     });
   });
+  it("filters model lists and lets an admin grant hidden models or restore the full list", async () => {
+    const stub = env.TEST_USER.getByName(`entitlement-picker-${crypto.randomUUID()}`);
+    await runInDurableObject(stub, async (user, ctx) => {
+      const storage = makeUserStorage(ctx.storage);
+      storage.created.put(true);
+      storage.profile.put({ type: "user", id: "picker-target", name: "Target" });
+      for (const id of ["allowed", "other"]) {
+        storage.aiModels.put({
+          profile: { type: "agent", id, name: id },
+          config: { provider: "openai", model: id, apiUrl: "https://example.test/v1", apiToken: "test" },
+        });
+      }
+      const available = await user.listModels();
+      expect(available.map(model => model.id).toSorted()).toEqual(["allowed", "other"]);
+      await user.assignModelEntitlement({ allowedModelIds: [], dailyCallLimit: 0 }, actor);
+      expect(await user.listModels()).toEqual([]);
+      await user.assignModelEntitlement({ allowedModelIds: ["allowed"], dailyCallLimit: 10 }, actor);
+      expect((await user.listModels()).map(model => model.id)).toEqual(["allowed"]);
+      await user.assignModelEntitlement(null, actor);
+      expect(await user.listModels()).toEqual(available);
+    });
+  });
+
 });

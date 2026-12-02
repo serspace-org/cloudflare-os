@@ -1084,8 +1084,8 @@ export interface AuthenticatedApi extends RpcTarget {
   setWorkspaceNotificationMute(workspaceId: string, mute: NotificationMute | null): Promise<void>;
 
   /**
-   * List the user's configured AI models of one kind, by default the language models, which can
-   * chat.
+   * List the user's configured AI models allowed by their entitlement policy, of one kind
+   * (language models by default). An account without a policy sees the full available list.
    *
    * Note that the list returned here could be different from a particular gadget's Overseer,
    * especially if the gadget is owned by someone else.

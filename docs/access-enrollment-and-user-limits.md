@@ -22,6 +22,8 @@ Where the deployment runs outside AI Gateway mode it has no catalog of its own, 
 
 A user entitlement cannot re-enable a model disabled for the deployment: every call re-resolves the model and re-checks its config, so a removed or reconfigured model stops working even when its ID stays allowed. Because the user owns what the ID of a model *they* added resolves to, a model named in their policy is no longer theirs to change: `addModel`, `updateModel` and `deleteModel` refuse an ID the account's own policy allows, so an allowed ID cannot be repointed at another provider or model.
 
+Model pickers receive only the models allowed by both the deployment and the account policy. With no models, the composer asks the user to contact an administrator. Removing a policy restores the full deployment-available list on the next model-list read.
+
 The backend enforces the entitlement at the model-execution boundary, not merely in the model picker: `UserDurableObject.consumeModelRequest()` is the single checkpoint, an atomic read-check-increment inside the user's Durable Object that rejects over-limit and off-allowlist calls before the provider is invoked. BYOK-routed requests pass through the same checkpoint and do not bypass the allowlist or the cap.
 
 A refusal is ordinary control flow, not a failure: the checkpoint throws a `ModelEntitlementError`, which an agent turn reports as its existing `usage_limit` outcome — the same shape the optional free-tier limit uses — so a user at their cap is neither logged as an error nor reported for triage.
@@ -57,9 +59,9 @@ Two things this inherits rather than establishes. The domain rule is only as goo
 
 ## Accounts and defaults
 
-- Gated registration is opt-in per deployment, through the `DENY_NEW_ACCOUNT_MODELS` environment variable ("on" or "off", off while unset). It is an environment variable, beside `ADMINS`, so a compromised admin session cannot open registration.
+- Gated registration is the default, through the `DENY_NEW_ACCOUNT_MODELS` environment variable ("on" or "off", on while unset). It is an environment variable, beside `ADMINS`, so a compromised admin session cannot open registration.
 - With it **on**, an account created by any sign-up path is born denied unless it is a deployment admin's: an empty allowlist and a cap of 0.
-- With it **off**, which is the default, a new account is created exactly as it was before this feature: no policy, deployment defaults. This is deliberate. A deployment that does not manage per-user limits must keep creating usable accounts, so an unrecognised value for the variable also leaves registration open rather than denying every new sign-up a model they themselves added. The restriction that must fail closed is the policy, and an assigned policy does.
+- An explicit **off** opts out: new accounts receive no policy and keep deployment defaults. Missing, blank or invalid values keep registration restricted. Existing deployments that previously omitted this variable now restrict **new** non-admin accounts; existing accounts are not migrated.
 - Deployment admins are never capped by this feature; assigning them a policy is possible but pointless.
 - Accounts that predate the feature carry no policy and stay unrestricted until an admin assigns one; nothing is migrated on deploy.
 - An admin can also explicitly clear a policy back to null ("Restore legacy defaults"). Clearing leaves the account **unrestricted** — for a born-denied account there are no legacy defaults to restore, so this one confirmed, audited action grants full model access. Treat it as a grant, not as a neutral reset.
@@ -95,7 +97,7 @@ Only deployment admins (the existing superadmin authority) can search users for 
 
 ## Rollout
 
-1. Merge and deploy the OS-side entitlement support while leaving website PR #25 unmerged. Set `DENY_NEW_ACCOUNT_MODELS=on` in the deployment that wants gated registration; leaving it unset changes nothing for an existing deployment.
+1. Merge and deploy the OS-side entitlement support while leaving website PR #25 unmerged. New non-admin accounts are restricted by default; only `DENY_NEW_ACCOUNT_MODELS=off` opts out.
 2. In Cloudflare Zero Trust, keep the current application protected and add approved emails to its existing allow policy. Do not add an `Everyone`/bypass policy, and keep the policy's identity providers ones that own the domains `NEW_ACCOUNT_TRUSTED_DOMAINS` would trust (see "Core team and public registrants").
 3. Enable signups in the OS Admin page so Access-approved users can provision on first sign-in.
 4. Assign a model allowlist and daily-call cap in OS Admin before the user makes model calls.
