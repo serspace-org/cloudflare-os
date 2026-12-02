@@ -14,17 +14,21 @@ The Admin area's Access tab assigns each existing account a model entitlement:
 - a maximum number of model calls per UTC day, 0 to 1,000,000;
 - current daily usage, with the UTC-midnight reset time.
 
-A user entitlement cannot re-enable a model disabled for the deployment: every charged call re-resolves the model and re-checks its config, so a removed or reconfigured model stops working even when its ID stays allowed.
+A user entitlement cannot re-enable a model disabled for the deployment: every call re-resolves the model and re-checks its config, so a removed or reconfigured model stops working even when its ID stays allowed. Because the user owns what the ID of a model *they* added resolves to, a model named in their policy is no longer theirs to change: `addModel`, `updateModel` and `deleteModel` refuse an ID the account's own policy allows, so an allowed ID cannot be repointed at another provider or model.
 
 The backend enforces the entitlement at the model-execution boundary, not merely in the model picker: `UserDurableObject.consumeModelRequest()` is the single checkpoint, an atomic read-check-increment inside the user's Durable Object that rejects over-limit and off-allowlist calls before the provider is invoked. BYOK-routed requests pass through the same checkpoint and do not bypass the allowlist or the cap.
+
+A refusal is ordinary control flow, not a failure: the checkpoint throws a `ModelEntitlementError`, which an agent turn reports as its existing `usage_limit` outcome — the same shape the optional free-tier limit uses — so a user at their cap is neither logged as an error nor reported for triage.
 
 What consumes one unit:
 
 - one agent turn, however many provider round-trips, in-turn compactions, or image/sub-requests it takes;
-- each automatic helper request: thread titles, gadget titles, and binding-name generation;
 - each call a gadget makes through a language- or decision-model binding.
 
-Deployment-admin actions (the Admin "test model" calls) consume nothing: they are reachable only by deployment admins, whom this feature does not cap.
+What is checked against the allowlist but consumes nothing:
+
+- the automatic helper requests the user did not ask for: thread titles, gadget titles, and binding-name generation. Charging these would make the admin's number unreadable, since one message would spend several units.
+- deployment-admin actions (the Admin "test model" calls), reachable only by deployment admins, whom this feature does not cap.
 
 ## Accounts and defaults
 
@@ -36,7 +40,9 @@ Deployment-admin actions (the Admin "test model" calls) consume nothing: they ar
 
 ## Authority and audit
 
-Only deployment admins (the existing superadmin authority) can search users for entitlement management, read a policy, or change one; the server re-checks the actor inside the user's Durable Object, not only in the Admin facade. User IDs resolve to existing accounts only. Every policy change is written to the deployment admin audit log before it takes effect, and a change whose audit record cannot be written is refused.
+Only deployment admins (the existing superadmin authority) can search users for entitlement management, read a policy, or change one; the server re-checks the actor inside the user's Durable Object, not only in the Admin facade. User IDs resolve to existing accounts only. Every policy change is written to the deployment admin audit log before it takes effect, and a change whose audit record cannot be written is refused. A policy reaches storage only through `assignModelEntitlement()`; there is deliberately no unaudited setter beside it.
+
+`getUserModelEntitlement()` reports the admin's own policy and the counters it generates, and nothing the account itself authored — so, like `listUsers()`, it is not recorded. In particular it does **not** report the models a user added: those IDs and names are the user's text, and reporting them is the audited `AdminUserView.listModels()`'s job, under `inspectUser()`'s reason and access level. The policy editor therefore offers the deployment's own catalog, and shows any other already-allowed ID as text.
 
 ## Rollout
 

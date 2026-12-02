@@ -1543,10 +1543,14 @@ export class AdminApiImpl extends RpcTarget implements AdminApi {
     if (!userId || !await user.whoamiIfExists()) {
       throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.userNotFound);
     }
+    // The account's own added models are deliberately not read here: those ids and names are the
+    // user's text, and reporting them is the audited AdminUserView.listModels()'s job, under
+    // inspectUser()'s reason and access level. The editor offers the deployment's own catalog
+    // instead (AdminSettingsView.gatewayModels), and assignModelEntitlement() still refuses an id
+    // the account cannot run.
     return {
       policy: await user.getModelEntitlement(),
       usage: await user.getModelEntitlementUsage(),
-      models: [...await user.listModels("language"), ...await user.listModels("decision")],
     };
   }
 

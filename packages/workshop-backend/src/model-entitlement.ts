@@ -37,3 +37,33 @@ export function sanitizeModelEntitlement(value: UserModelEntitlement | null): Us
   }
   return { allowedModelIds: [...allowedModelIds], dailyCallLimit };
 }
+
+/** Why a model request was refused by the account's policy, rather than by a failure. */
+export type ModelEntitlementRefusal = "MODEL_NOT_ENTITLED" | "MODEL_QUOTA_EXHAUSTED";
+
+/**
+ * A policy refusal from UserDurableObject.consumeModelRequest(): ordinary control flow, not an
+ * incident. Carries the refusal so a caller can report it as a limit rather than an error, and
+ * reaches a user as `message` (overseer turns it into a usage_limit failure).
+ */
+export class ModelEntitlementError extends Error {
+  readonly refusal: ModelEntitlementRefusal;
+
+  constructor(refusal: ModelEntitlementRefusal, resetAt?: string) {
+    super(refusal === "MODEL_NOT_ENTITLED"
+        ? "This model is not enabled for your account."
+        : `You have reached your daily model request limit.${
+            resetAt === undefined ? "" : ` It resets at ${resetAt}.`}`);
+    this.name = "ModelEntitlementError";
+    this.refusal = refusal;
+  }
+}
+
+/**
+ * Whether `value` is a policy refusal, including one that crossed a Durable Object boundary: RPC
+ * keeps an error's `name` and `message` but not its class or its own properties, so the name is
+ * what a caller in another object can match on.
+ */
+export function isModelEntitlementRefusal(value: unknown): value is Error {
+  return value instanceof Error && value.name === "ModelEntitlementError";
+}

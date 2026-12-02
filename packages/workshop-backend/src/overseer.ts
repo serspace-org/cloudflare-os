@@ -60,6 +60,7 @@ import {
   UserGatewayRouting,
 } from "./ai-models";
 import { AgentTurnError, completeText } from "./ai-invoke";
+import { isModelEntitlementRefusal } from "./model-entitlement.js";
 import {
   AiGatewayLogRetryableError,
   getAiGatewayConfig,
@@ -9406,11 +9407,24 @@ class OverseerImpl implements AgentHooks {
               metadata: { source: "chat", gadgetId: this.ctx.id.toString(), chatId },
             });
         // One unit of the owner's per-user model quota per agent turn, consumed before the turn
-        // starts whatever it costs the provider in steps. Parity with the usage check above: a
-        // workspace with no owner skips enforcement rather than failing.
+        // starts whatever it costs the provider in steps. Parity with the usage check above in
+        // both directions: a workspace with no owner skips enforcement rather than failing, and a
+        // policy refusal ends the turn as a usage limit, not as an error -- it is ordinary control
+        // flow, so it must not be logged as a failure or reported for triage.
         if (this.ownerId) {
-          await this.users.get(this.users.idFromString(this.ownerId))
-              .consumeModelRequest(aiModel.config, aiModel.profile.id);
+          try {
+            await this.users.get(this.users.idFromString(this.ownerId))
+                .consumeModelRequest(aiModel.config, aiModel.profile.id);
+          } catch (err) {
+            if (!isModelEntitlementRefusal(err)) throw err;
+            turn.setErrorType("usage_limit");
+            failure = {message: err.message, code: "usage_limit"};
+            turnLogger.debug("agent run finished", {
+              event: "agent.run.finished", outcome: "usage_limit",
+              durationMs: Date.now() - startedAt,
+            });
+            return;
+          }
         }
         turn.setModel(chosenModel.model);
 
@@ -9923,8 +9937,11 @@ class OverseerImpl implements AgentHooks {
       quick: {config: AiModelConfig, initiator: AiChatAuthorInfo}): Promise<string | undefined> {
     try {
       let model = getModel(this.env, quick.config, quick.initiator);
+      // Checked against the allowlist but not charged: the user did not ask for this request,
+      // and charging it would make the admin's cap unreadable (see consumeModelRequest()).
       if (this.ownerId) {
-        await this.users.get(this.users.idFromString(this.ownerId)).consumeModelRequest(quick.config);
+        await this.users.get(this.users.idFromString(this.ownerId))
+            .consumeModelRequest(quick.config, undefined, false);
       }
       let result = await completeText(model, {
         signal: AbortSignal.timeout(10_000),
@@ -10939,8 +10956,10 @@ class OverseerImpl implements AgentHooks {
         metadata: { source: "thread-title", gadgetId: this.ctx.id.toString(), chatId },
       });
 
+      // Checked but not charged, as the quick-model helper above.
       if (this.ownerId) {
-        await this.users.get(this.users.idFromString(this.ownerId)).consumeModelRequest(modelConfig);
+        await this.users.get(this.users.idFromString(this.ownerId))
+            .consumeModelRequest(modelConfig, undefined, false);
       }
       let result = await completeText(model, {
         // TODO: Is there a better way to convince the LLM just to summarize and not to follow
@@ -10997,8 +11016,10 @@ class OverseerImpl implements AgentHooks {
         metadata: { source: "gadget-title", gadgetId: this.ctx.id.toString(), chatId },
       });
 
+      // Checked but not charged, as the quick-model helper above.
       if (this.ownerId) {
-        await this.users.get(this.users.idFromString(this.ownerId)).consumeModelRequest(modelConfig);
+        await this.users.get(this.users.idFromString(this.ownerId))
+            .consumeModelRequest(modelConfig, undefined, false);
       }
       let gadgetTitle = await completeText(model, {
         prompt: "Below is the log of a chat session that led to a coding agent writing " +

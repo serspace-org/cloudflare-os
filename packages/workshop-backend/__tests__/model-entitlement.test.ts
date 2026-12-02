@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
-import { sanitizeModelEntitlement } from "../src/model-entitlement.js";
+import { isModelEntitlementRefusal, sanitizeModelEntitlement } from "../src/model-entitlement.js";
 import type { UserModelEntitlement } from "../src/storage-schema/user-storage.js";
-import type { UserDurableObject } from "../src/user.js";
+import { UserDurableObject } from "../src/user.js";
 
 declare module "cloudflare:workers" {
   interface ProvidedEnv {
@@ -80,26 +80,30 @@ describe("model entitlement validation", () => {
 });
 
 describe("User Durable Object entitlement persistence", () => {
-  it("keeps the saved policy after invalid updates and clears only on explicit null", async () => {
+  // A policy is written only by assignModelEntitlement(), which audits first; these tests write
+  // the stored value directly, as the quota tests below do, rather than through an admin session.
+  it("survives a Durable Object reset and gates the chat model picker", async () => {
     const stub = env.TEST_USER.getByName(`entitlement-${crypto.randomUUID()}`);
-    await runInDurableObject(stub, async user => {
-      const policy = { allowedModelIds: ["approved-model"], dailyCallLimit: 12 };
+    await inEntitled(stub, async user => {
       expect(user.getModelEntitlement()).toBeNull();
-      user.setModelEntitlement(policy);
-      expect(() => user.setModelEntitlement({ ...policy, dailyCallLimit: -1 })).toThrow();
-      expect(() => user.setModelEntitlement({ ...policy, allowedModelIds: [" "] })).toThrow();
-      expect(user.getModelEntitlement()).toEqual(policy);
+      user.storage.modelEntitlement.put({ allowedModelIds: ["approved-model"], dailyCallLimit: 12 });
     });
-    await runInDurableObject(stub, async user => {
+    await inEntitled(stub, async user => {
       expect(user.getModelEntitlement()).toEqual({ allowedModelIds: ["approved-model"], dailyCallLimit: 12 });
       await expect(user.getChatContext("not-approved"))
           .rejects.toThrow("This model is not enabled for your account.");
-      user.setModelEntitlement({ allowedModelIds: [], dailyCallLimit: 0 });
+      user.storage.modelEntitlement.put({ allowedModelIds: [], dailyCallLimit: 0 });
       await expect(user.getChatContext("approved-model"))
           .rejects.toThrow("This model is not enabled for your account.");
-      user.setModelEntitlement(null);
+      user.storage.modelEntitlement.put(null);
       expect(user.getModelEntitlement()).toBeNull();
     });
+  });
+
+  it("offers no unaudited writer beside the audited assignment", () => {
+    // Guards the invariant rather than the type: a policy reaches storage only through
+    // assignModelEntitlement(), which records the change before it takes effect.
+    expect("setModelEntitlement" in UserDurableObject.prototype).toBe(false);
   });
 });
 
@@ -112,7 +116,7 @@ describe("per-user model quota consumption", () => {
       await user.consumeModelRequest(MODEL_CONFIG, "approved-model");
       await user.consumeModelRequest(MODEL_CONFIG, "approved-model");
       await expect(user.consumeModelRequest(MODEL_CONFIG, "approved-model"))
-          .rejects.toThrow(/Daily model call limit reached/);
+          .rejects.toThrow(/daily model request limit/i);
       expect(user.getModelEntitlementUsage()).toMatchObject({ used: 2, limit: 2, remaining: 0 });
     });
   });
@@ -170,6 +174,66 @@ describe("new-account model entitlement defaults", () => {
     await runInDurableObject(admin, async user => {
       await user.authenticateFromCfAccess("deployment-admin@example.test", true);
       expect(user.getModelEntitlement()).toBeNull();
+    });
+  });
+});
+
+describe("policy refusals and uncharged helper requests", () => {
+  it("names the refusal so a caller can tell a limit from a failure", async () => {
+    const stub = env.TEST_USER.getByName(`entitlement-refusal-${crypto.randomUUID()}`);
+    await inEntitled(stub, async user => {
+      user.storage.aiModels.put(storedModel("approved-model"));
+      user.storage.modelEntitlement.put({ allowedModelIds: ["approved-model"], dailyCallLimit: 1 });
+
+      const offAllowlist = await user.consumeModelRequest(MODEL_CONFIG, "other-model")
+          .then(() => null, (error: unknown) => error);
+      expect(isModelEntitlementRefusal(offAllowlist)).toBe(true);
+
+      await user.consumeModelRequest(MODEL_CONFIG, "approved-model");
+      const overCap = await user.consumeModelRequest(MODEL_CONFIG, "approved-model")
+          .then(() => null, (error: unknown) => error);
+      expect(isModelEntitlementRefusal(overCap)).toBe(true);
+      expect((overCap as Error).message).toMatch(/daily model request limit/i);
+    });
+  });
+
+  it("checks an uncharged request against the allowlist without spending the cap", async () => {
+    const stub = env.TEST_USER.getByName(`entitlement-uncharged-${crypto.randomUUID()}`);
+    await inEntitled(stub, async user => {
+      user.storage.aiModels.put(storedModel("approved-model"));
+      user.storage.modelEntitlement.put({ allowedModelIds: ["approved-model"], dailyCallLimit: 1 });
+
+      // A helper request: allowed, and free, however many of them run.
+      await user.consumeModelRequest(MODEL_CONFIG, undefined, false);
+      await user.consumeModelRequest(MODEL_CONFIG, undefined, false);
+      expect(user.getModelEntitlementUsage().used).toBe(0);
+
+      // Still refused when the model is not the account's to run.
+      await expect(user.consumeModelRequest(
+          { ...MODEL_CONFIG, model: "other" }, undefined, false)).rejects.toThrow();
+
+      // And it left the whole cap for the user's own request.
+      await user.consumeModelRequest(MODEL_CONFIG, "approved-model");
+      expect(user.getModelEntitlementUsage()).toMatchObject({ used: 1, remaining: 0 });
+    });
+  });
+
+  it("refuses to let a user repoint a model their policy allows", async () => {
+    const stub = env.TEST_USER.getByName(`entitlement-repoint-${crypto.randomUUID()}`);
+    await inEntitled(stub, async user => {
+      user.storage.aiModels.put(storedModel("approved-model"));
+      user.storage.modelEntitlement.put({ allowedModelIds: ["approved-model"], dailyCallLimit: 5 });
+
+      // Deleting then re-adding the id would otherwise point it at any provider and model, which
+      // would make the allowlist advisory for a model the user added.
+      await expect(user.deleteModel("approved-model")).rejects.toThrow(/assigned to your account/);
+      await expect(user.updateModel({ type: "agent", id: "approved-model", name: "Approved" },
+          { ...MODEL_CONFIG, apiUrl: "https://elsewhere.example/v1" }))
+          .rejects.toThrow(/assigned to your account/);
+
+      // A model the policy does not name stays the user's own to manage.
+      user.storage.aiModels.put(storedModel("spare-model"));
+      await user.deleteModel("spare-model");
     });
   });
 });

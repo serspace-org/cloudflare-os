@@ -2051,16 +2051,47 @@ export type AdminUserRecord = UserDirectoryRecord & {
   isAdmin: boolean;
 };
 
-/** Per-user policy. Null means legacy deployment defaults; an empty list denies all models. */
+/**
+ * One account's model policy, as a deployment admin assigns it
+ * (AdminApi.setUserModelEntitlement()). Null in place of a policy means the account predates
+ * per-user limits and keeps the deployment's defaults; a policy whose allowlist is empty denies
+ * every model. The backend enforces both at the model-execution boundary, so neither depends on
+ * the model picker.
+ */
 export type UserModelEntitlement = {
+  /** The model ids the account may run. Empty denies every model. Each id must name a model the
+   * account can run: the deployment's catalog, or one the user added where the deployment allows
+   * user-added models. */
   allowedModelIds: string[];
+  /** How many model requests the account may make per UTC day, 0 to 1,000,000. One agent turn and
+   * each call a gadget makes through a model binding count as one. */
   dailyCallLimit: number;
 };
 
+/**
+ * One account's model policy and today's usage, as AdminApi.getUserModelEntitlement() reports
+ * them. It names no model of the account's own: the models a user added are the audited
+ * AdminUserView.listModels()'s to report, so the policy editor offers the deployment's own
+ * catalog (AdminSettingsView.gatewayModels) and shows any other allowed id as text.
+ */
 export type AdminUserEntitlementView = {
+  /** The account's assigned policy, or null while it has none. */
   policy: UserModelEntitlement | null;
-  models: AiChatAuthorInfo[];
-  usage: { used: number; limit: number | null; remaining: number | null; resetAt: string };
+  /** Today's usage against the policy's cap. `limit` and `remaining` are null while no policy
+   * caps the account. */
+  usage: UserModelEntitlementUsage;
+};
+
+/** What an account has spent against its daily model cap, and when the cap next resets. */
+export type UserModelEntitlementUsage = {
+  /** Requests charged to the account so far in the current UTC day. */
+  used: number;
+  /** The policy's cap, or null while the account has no policy. */
+  limit: number | null;
+  /** How many requests remain, or null while the account has no policy. */
+  remaining: number | null;
+  /** When the count resets: the next UTC midnight, as an ISO 8601 string. */
+  resetAt: string;
 };
 
 /** Options for AdminApi.listUsers(). */
@@ -2873,10 +2904,23 @@ export interface AdminApi {
    */
   listUsers(options?: AdminUserQuery): Promise<AdminUserPage>;
 
-  /** Deployment-admin-only policy and available models for an existing account. */
+  /**
+   * The model policy a deployment admin assigned `userId`, and the account's usage against it.
+   * Reads nothing the account itself authored, so it is not recorded, as listUsers() is not: the
+   * models a user added are AdminUserView.listModels()'s to report, under inspectUser()'s reason
+   * and access level. Throws "userNotFound" for an id that names no account, and "notAdmin" for a
+   * caller who is not a deployment admin.
+   */
   getUserModelEntitlement(userId: string): Promise<AdminUserEntitlementView>;
 
-  /** Audited assignment; null explicitly restores legacy defaults, not deny-all. */
+  /**
+   * Assign `userId` a model policy, or pass null to remove one. Recorded as an AdminSettingRecord
+   * before it takes effect, and refused if that record cannot be written. Removing a policy leaves
+   * the account **unrestricted**, which for an account created with a policy is a grant, not a
+   * reset. Throws "userNotFound" for an id that names no account, "notAdmin" for a caller who is
+   * not a deployment admin, and a TypeError for a policy outside the bounds in
+   * UserModelEntitlement.
+   */
   setUserModelEntitlement(userId: string, policy: UserModelEntitlement | null): Promise<void>;
 
   /**
