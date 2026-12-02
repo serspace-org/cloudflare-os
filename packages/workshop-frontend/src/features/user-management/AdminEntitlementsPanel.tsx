@@ -1,107 +1,295 @@
 import { useEffect, useState } from 'react'
 import type { RpcStub } from 'capnweb'
-import type { AdminApi, AdminUserEntitlementView, AdminUserPage } from '@gadgets/workshop-shared/api'
+import { Button, Input, Loader } from '@cloudflare/kumo'
+import { UserGear } from '@phosphor-icons/react'
+import type {
+  AdminApi, AdminSettingsView, AdminUserEntitlementView, AdminUserPage,
+} from '@gadgets/workshop-shared/api'
+import { logRpcFailure } from '../../rpcErrors'
 
-export function AdminEntitlementsPanel({ admin }: { admin: RpcStub<AdminApi> }) {
+/** The deployment's own model catalog, as the Access tab already holds it. */
+type GatewayModels = AdminSettingsView['gatewayModels']
+
+/** The largest cap AdminApi.setUserModelEntitlement() accepts (see UserModelEntitlement). */
+const MAX_DAILY_CALLS = 1_000_000
+
+/**
+ * Per-user model access, in the Access tab beside the sign-up controls: a deployment admin finds
+ * an account, chooses which models it may run, and caps its model requests per UTC day. The
+ * backend enforces both; nothing here is a client-side restriction.
+ *
+ * The model choices are the deployment's own catalog. An account's own added models are not shown:
+ * reporting those is the audited AdminUserView.listModels()'s job (`cf-os api`), so one already
+ * allowed appears here as its id alone.
+ */
+export function AdminEntitlementsPanel(
+    { admin, gatewayModels }: { admin: RpcStub<AdminApi>; gatewayModels: GatewayModels }) {
   const [query, setQuery] = useState('')
   const [page, setPage] = useState<AdminUserPage>({ users: [] })
   const [selected, setSelected] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+
   async function search(cursor?: string) {
-    setBusy(true); setError('')
+    setBusy(true)
+    setError('')
     try {
       const next = await admin.listUsers({ query, cursor, limit: 25 })
-      setPage(previous => cursor ? { ...next, users: [...previous.users, ...next.users] } : next)
-    } catch { setError('Could not load users. Try again.') }
-    finally { setBusy(false) }
+      setPage((previous) => (cursor ? { ...next, users: [...previous.users, ...next.users] } : next))
+    } catch (err) {
+      logRpcFailure('admin.listUsers', err)
+      setError('Could not load users. Try again.')
+    } finally {
+      setBusy(false)
+    }
   }
-  return <section className="bg-kumo-elevated border border-kumo-line rounded-xl p-6 space-y-4">
-    <h2 className="text-lg font-semibold">Per-user model access</h2>
-    <p className="text-sm text-kumo-subtle">Search existing accounts to assign a model allowlist and daily call limit. This does not grant Cloudflare Access admission.</p>
-    <form className="flex flex-wrap gap-2" onSubmit={event => { event.preventDefault(); void search() }}>
-      <input aria-label="Find user" className="border rounded p-2 bg-transparent" value={query} maxLength={1000}
-        disabled={busy} onChange={event => setQuery(event.target.value)} placeholder="Email or name" />
-      <button className="border rounded px-3" disabled={busy}>Search users</button>
-    </form>
-    {error && <p role="alert">{error}</p>}
-    <ul className="space-y-2">{page.users.map(user => <li key={user.id}>
-      <button className="underline text-left break-all" onClick={() => setSelected(user.id)}>
-        {user.name} — {user.id}{user.isAdmin ? ' (admin)' : ''}
-      </button>
-    </li>)}</ul>
-    {page.nextCursor && <button disabled={busy} onClick={() => void search(page.nextCursor)}>Load more users</button>}
-    {selected && <PolicyEditor key={selected} admin={admin} userId={selected} />}
-  </section>
+
+  return (
+    <div className="bg-kumo-elevated border border-kumo-line rounded-xl p-6">
+      <div className="flex items-center gap-4">
+        <div className="w-9 h-9 rounded-lg flex-shrink-0 flex items-center justify-center bg-kumo-tint">
+          <UserGear size={18} className="text-kumo-subtle" />
+        </div>
+        <div className="flex-1 min-w-0">
+          <h2 className="text-lg font-semibold text-kumo-strong">Per-user model access</h2>
+          <p className="text-sm text-kumo-subtle mt-0.5">
+            Choose which models an account may run and how many model requests it may make each
+            day. Enforced on the server. This does not decide who may sign in: if Cloudflare Access
+            protects this deployment, admission stays in the Access policy.
+          </p>
+        </div>
+      </div>
+
+      <form
+        className="flex flex-wrap items-center gap-2 mt-5"
+        onSubmit={(event) => {
+          event.preventDefault()
+          void search()
+        }}
+      >
+        <Input
+          aria-label="Find user"
+          value={query}
+          maxLength={1000}
+          disabled={busy}
+          placeholder="Email or name"
+          onChange={(event) => setQuery(event.target.value)}
+        />
+        <Button type="submit" variant="secondary" size="sm" loading={busy}>
+          Search users
+        </Button>
+      </form>
+
+      {error && (
+        <p role="alert" className="text-sm text-kumo-danger mt-3">
+          {error}
+        </p>
+      )}
+
+      {page.users.length > 0 && (
+        <ul className="mt-4 space-y-1">
+          {page.users.map((user) => (
+            <li key={user.id}>
+              <Button
+                variant={user.id === selected ? 'primary' : 'ghost'}
+                size="sm"
+                onClick={() => setSelected(user.id)}
+              >
+                <span className="break-all">
+                  {user.name} — {user.id}
+                  {user.isAdmin ? ' (admin)' : ''}
+                </span>
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {page.nextCursor && (
+        <Button
+          variant="ghost"
+          size="sm"
+          className="mt-2"
+          disabled={busy}
+          onClick={() => void search(page.nextCursor)}
+        >
+          Load more users
+        </Button>
+      )}
+
+      {selected && (
+        <PolicyEditor key={selected} admin={admin} userId={selected} gatewayModels={gatewayModels} />
+      )}
+    </div>
+  )
 }
 
-function PolicyEditor({ admin, userId }: { admin: RpcStub<AdminApi>; userId: string }) {
+function PolicyEditor({ admin, userId, gatewayModels }: {
+  admin: RpcStub<AdminApi>
+  userId: string
+  gatewayModels: GatewayModels
+}) {
   const [view, setView] = useState<AdminUserEntitlementView | null>(null)
   const [ids, setIds] = useState<string[]>([])
   const [limit, setLimit] = useState('0')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
+  const [failed, setFailed] = useState(false)
   const [restore, setRestore] = useState(false)
+
   useEffect(() => {
     let cancelled = false
-    admin.getUserModelEntitlement(userId).then(result => {
+    admin.getUserModelEntitlement(userId).then((result) => {
       if (cancelled) return
-      setView(result); setIds(result.policy?.allowedModelIds ?? [])
+      setView(result)
+      setIds(result.policy?.allowedModelIds ?? [])
       setLimit(String(result.policy?.dailyCallLimit ?? 0))
-    }, () => { if (!cancelled) setMessage('Could not load this policy. Select the user again to retry.') })
-    return () => { cancelled = true }
+    }, (err: unknown) => {
+      logRpcFailure('admin.getUserModelEntitlement', err)
+      if (cancelled) return
+      setFailed(true)
+      setMessage('Could not load this policy. Select the user again to retry.')
+    })
+    return () => {
+      cancelled = true
+    }
   }, [admin, userId])
+
   async function save(clear = false) {
     const dailyCallLimit = Number(limit)
-    if (!clear && (limit.trim() === '' || !Number.isSafeInteger(dailyCallLimit) || dailyCallLimit < 0 || dailyCallLimit > 1_000_000)) {
-      setMessage('Enter a whole-number limit between 0 and 1,000,000.'); return
+    if (!clear && (limit.trim() === '' || !Number.isSafeInteger(dailyCallLimit) ||
+        dailyCallLimit < 0 || dailyCallLimit > MAX_DAILY_CALLS)) {
+      setFailed(true)
+      setMessage('Enter a whole-number limit between 0 and 1,000,000.')
+      return
     }
-    setBusy(true); setMessage('')
+    setBusy(true)
+    setMessage('')
     try {
-      const policy = clear ? null : { allowedModelIds: ids, dailyCallLimit }
-      await admin.setUserModelEntitlement(userId, policy)
-      // Re-read the policy and its usage: the save may have been beaten by the user's own
-      // calls, and the server's stored policy is what the next editor should show.
+      await admin.setUserModelEntitlement(userId, clear ? null : { allowedModelIds: ids, dailyCallLimit })
+      // Re-read the policy and its usage: the save may have been beaten by the user's own calls,
+      // and the server's stored policy is what the next editor should show.
       const fresh = await admin.getUserModelEntitlement(userId)
       setView(fresh)
       setIds(fresh.policy?.allowedModelIds ?? [])
       setLimit(String(fresh.policy?.dailyCallLimit ?? 0))
-      setRestore(false); setMessage('Policy saved.')
-    } catch { setMessage('Policy was not saved. Check model availability and your admin access, then retry.') }
-    finally { setBusy(false) }
+      setRestore(false)
+      setFailed(false)
+      setMessage('Policy saved.')
+    } catch (err) {
+      logRpcFailure('admin.setUserModelEntitlement', err)
+      setFailed(true)
+      setMessage('Policy was not saved. Check model availability and your admin access, then retry.')
+    } finally {
+      setBusy(false)
+    }
   }
-  const missing = ids.filter(id => !view?.models.some(model => model.id === id))
-  return <div className="border-t border-kumo-line pt-4 space-y-3">
-    <h3 className="font-semibold break-all">{userId}</h3>
-    <p role="status">{message}</p>
-    {!view ? <p>Loading policy…</p> : <>
-      <p className="text-sm">{view.policy === null ? 'Legacy deployment defaults: no per-user policy assigned.' : 'An explicit per-user policy is assigned.'}</p>
-      {view.policy !== null && (
-        <p className="text-sm text-kumo-subtle">
-          {view.usage.used} of {view.usage.limit} calls used today; resets at {new Date(view.usage.resetAt).toLocaleString()}.
-          Each agent turn or model request counts as one call.
-        </p>
+
+  // The deployment's enabled models, plus any already-allowed id the catalog does not name: one the
+  // user added, or one the deployment has since stopped offering. Either way it stays visible, so
+  // clearing it is a deliberate act rather than a silent loss.
+  const offered = (gatewayModels?.models ?? [])
+      .filter((model) => model.mode !== 'disabled')
+      .map((model) => ({ id: model.id, label: model.name }))
+  const extra = ids.filter((id) => !offered.some((model) => model.id === id))
+      .map((id) => ({ id, label: `${id} (not in the deployment's catalog)` }))
+
+  return (
+    <div className="border-t border-kumo-line mt-5 pt-5 space-y-3">
+      <h3 className="font-semibold text-kumo-strong break-all">{userId}</h3>
+      <p role="status" className={`text-sm ${failed ? 'text-kumo-danger' : 'text-kumo-subtle'}`}>
+        {message}
+      </p>
+
+      {!view ? (
+        failed ? null : <Loader />
+      ) : (
+        <>
+          <p className="text-sm">
+            {view.policy === null
+              ? 'No per-user policy: this account keeps the deployment defaults.'
+              : 'An explicit per-user policy is assigned.'}
+          </p>
+
+          {view.policy !== null && (
+            <p className="text-sm text-kumo-subtle">
+              {view.usage.used} of {view.usage.limit} requests used today; resets at{' '}
+              {new Date(view.usage.resetAt).toLocaleString()}. One agent turn, and each call a
+              gadget makes through a model binding, counts as one. Chat titles and other automatic
+              requests are not counted.
+            </p>
+          )}
+
+          <fieldset disabled={busy} className="space-y-2">
+            <legend className="text-sm font-medium">
+              Allowed models (none selected denies every model)
+            </legend>
+            {offered.length === 0 && extra.length === 0 && (
+              <p className="text-sm text-kumo-subtle">
+                This deployment offers no models of its own, so there is nothing to choose. An
+                account can still be capped, or denied every model by saving with none selected.
+              </p>
+            )}
+            {[...offered, ...extra].map((model) => (
+              <label key={model.id} className="flex gap-2 items-start text-sm">
+                <input
+                  type="checkbox"
+                  checked={ids.includes(model.id)}
+                  onChange={(event) =>
+                    setIds((previous) =>
+                      event.target.checked
+                        ? [...previous, model.id]
+                        : previous.filter((id) => id !== model.id))}
+                />
+                <span className="break-all">{model.label}</span>
+              </label>
+            ))}
+
+            <label className="block text-sm font-medium pt-2">
+              Model requests per UTC day
+              <Input
+                aria-label="Daily model request cap"
+                type="number"
+                min="0"
+                max={String(MAX_DAILY_CALLS)}
+                step="1"
+                value={limit}
+                className="mt-1"
+                onChange={(event) => setLimit(event.target.value)}
+              />
+            </label>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <Button variant="primary" size="sm" loading={busy} onClick={() => void save()}>
+                Save policy
+              </Button>
+            </div>
+          </fieldset>
+
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={busy}
+            onClick={() => setRestore(!restore)}
+          >
+            Remove this policy…
+          </Button>
+
+          {restore && (
+            <div role="group" aria-label="Confirm removal" className="space-y-2">
+              <p className="text-sm text-kumo-subtle">
+                Removing the policy leaves this account <strong>unrestricted</strong> — the state of
+                accounts that predate per-user limits. It is not a deny-all policy: for an account
+                created with one, removing it grants full model access. To deny every model instead,
+                save with no model selected.
+              </p>
+              <Button variant="destructive" size="sm" disabled={busy} onClick={() => void save(true)}>
+                Remove policy
+              </Button>
+            </div>
+          )}
+        </>
       )}
-      <fieldset disabled={busy} className="space-y-2">
-        <legend>Allowed models (none selected denies all models)</legend>
-        {[...view.models.map(model => ({ id: model.id, label: model.name })), ...missing.map(id => ({ id, label: `${id} (unavailable — remove before saving)` }))].map(model =>
-          <label key={model.id} className="flex gap-2 items-start">
-            <input type="checkbox" checked={ids.includes(model.id)} onChange={event => setIds(previous =>
-              event.target.checked ? [...previous, model.id] : previous.filter(id => id !== model.id))} />
-            <span className="break-all">{model.label}</span>
-          </label>)}
-        <label className="block">Daily call cap (UTC)
-          <input aria-label="Daily call cap" type="number" min="0" max="1000000" step="1" value={limit}
-            className="block border rounded p-2 bg-transparent" onChange={event => setLimit(event.target.value)} />
-        </label>
-        <p className="text-sm text-kumo-subtle">Saving assigns the allowlist and daily cap immediately; the cap is enforced server-side and resets at UTC midnight.</p>
-        <button className="border rounded px-3 py-2" onClick={() => void save()}>Save policy</button>
-      </fieldset>
-      <button disabled={busy} className="underline" onClick={() => setRestore(!restore)}>Restore legacy defaults…</button>
-      {restore && <div role="group" aria-label="Confirm restore">
-        <p>Removing the per-user policy leaves the account unrestricted — the state of accounts created before per-user limits. It is not a deny-all policy, and it grants full model access to accounts that were created without one.</p>
-        <button disabled={busy} className="border rounded p-2" onClick={() => void save(true)}>Confirm restore</button>
-      </div>}
-    </>}
-  </div>
+    </div>
+  )
 }

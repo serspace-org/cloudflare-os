@@ -570,8 +570,6 @@ export default function AdminPage() {
         />
       )}
 
-      {activeTab === 'access' && <AdminEntitlementsPanel admin={admin.api} />}
-
       {/* Sign-ups and user search */}
       {activeTab === 'access' && (
         <>
@@ -643,6 +641,8 @@ export default function AdminPage() {
               />
             </div>
           </div>
+
+          <AdminEntitlementsPanel admin={admin.api} gatewayModels={gatewayModels} />
         </>
       )}
 
