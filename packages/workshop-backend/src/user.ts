@@ -35,12 +35,11 @@ import {
   type DeviceSessionCredential, type DeviceSessionHandoff,
 } from "./auth/device-session-handoff.js";
 import { DIRECTORY_ACTIVITY_INTERVAL_MS, type UserDirectoryActivity } from "./user-directory.js";
-import type { AdminViewTerms } from "./admin-access.js";
+import { adminAccessPolicy, adminSettingChange, type AdminSettingActor, type AdminViewTerms } from "./admin-access.js";
 import { openAdminUserView } from "./admin-user-view.js";
 import { UserSubscriptions } from "./user-subscriptions.js";
 import { sanitizeModelEntitlement } from "./model-entitlement.js";
 import { isDeploymentAdmin } from "./auth/config.js";
-import { adminAccessPolicy, adminSettingChange, type AdminSettingActor } from "./admin-access.js";
 
 const logger = createWorkshopLogger("workshop.user");
 
@@ -528,6 +527,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
         throw new Error("New sign-ups are currently disabled on this deployment.");
       }
       // Create on first use.
+      this.initializeModelEntitlement(email);
       this.storage.created.put(true);
       this.storage.createdAt.put(new Date());
       this.storage.profile.put({
@@ -668,6 +668,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
       return null;
     }
 
+    this.initializeModelEntitlement(username);
     this.storage.created.put(true);
     this.storage.createdAt.put(new Date());
     this.storage.profile.put({
@@ -699,6 +700,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   async loginOrCreateViaGatekeeper(email: string, allowCreate: boolean): Promise<string | null> {
     if (!this.storage.created.get()) {
       if (!allowCreate) return null;
+      this.initializeModelEntitlement(email);
       this.storage.created.put(true);
       this.storage.createdAt.put(new Date());
       this.storage.profile.put({
@@ -1775,6 +1777,40 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     const pending = this.entitlementMutationTail.then(apply);
     this.entitlementMutationTail = pending.catch(() => {});
     await pending;
+  }
+
+  getModelEntitlementUsage() {
+    const stored = this.storage.entitlementUsage.get();
+    const used = stored?.day === utcDayKey() ? stored.count : 0;
+    const limit = this.storage.modelEntitlement.get()?.dailyCallLimit ?? null;
+    return { used, limit, remaining: limit === null ? null : Math.max(0, limit - used), resetAt: nextUtcMidnightIso() };
+  }
+
+  /** Internal only: reserve one actual model request against the account's current policy. */
+  async consumeModelRequest(config: AiModelConfig, modelId?: string): Promise<void> {
+    // Catalog reads may yield. Read policy and usage only afterwards; there is no await between
+    // the final policy decision and the write, so parallel requests cannot oversubscribe a cap.
+    const models = await getGatewayModels(this.env);
+    const policy = this.storage.modelEntitlement.get();
+    if (policy === null) return; // Deliberate legacy-account migration policy.
+    const ids = modelId === undefined ? policy.allowedModelIds : [modelId];
+    const allowed = ids.some(id => {
+      if (!policy.allowedModelIds.includes(id)) return false;
+      const resolved = this.#resolveModel(id, models);
+      return resolved && resolved.config.provider === config.provider &&
+          resolved.config.model === config.model && resolved.config.apiUrl === config.apiUrl;
+    });
+    if (!allowed) throw new Error("This model is not enabled for your account.");
+    const usage = this.getModelEntitlementUsage();
+    if (usage.remaining === 0) throw new Error(`Daily model call limit reached. Resets at ${usage.resetAt}.`);
+    this.storage.entitlementUsage.put({ day: utcDayKey(), count: usage.used + 1 });
+  }
+
+  /** New non-admin accounts start denied; existing accounts are not silently migrated. */
+  private initializeModelEntitlement(userId: string): void {
+    if (!isDeploymentAdmin(this.env, userId)) {
+      this.storage.modelEntitlement.put({ allowedModelIds: [], dailyCallLimit: 0 });
+    }
   }
 
   /** Read the deployment-admin-assigned model allowlist and daily quota. */

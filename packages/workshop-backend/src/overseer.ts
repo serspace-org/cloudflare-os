@@ -9405,6 +9405,13 @@ class OverseerImpl implements AgentHooks {
               userGateway: byokRouting,
               metadata: { source: "chat", gadgetId: this.ctx.id.toString(), chatId },
             });
+        // One unit of the owner's per-user model quota per agent turn, consumed before the turn
+        // starts whatever it costs the provider in steps. Parity with the usage check above: a
+        // workspace with no owner skips enforcement rather than failing.
+        if (this.ownerId) {
+          await this.users.get(this.users.idFromString(this.ownerId))
+              .consumeModelRequest(aiModel.config, aiModel.profile.id);
+        }
         turn.setModel(chosenModel.model);
 
         let controller = liveChat.cancelController;
@@ -9916,6 +9923,9 @@ class OverseerImpl implements AgentHooks {
       quick: {config: AiModelConfig, initiator: AiChatAuthorInfo}): Promise<string | undefined> {
     try {
       let model = getModel(this.env, quick.config, quick.initiator);
+      if (this.ownerId) {
+        await this.users.get(this.users.idFromString(this.ownerId)).consumeModelRequest(quick.config);
+      }
       let result = await completeText(model, {
         signal: AbortSignal.timeout(10_000),
         prompt:
@@ -10929,6 +10939,9 @@ class OverseerImpl implements AgentHooks {
         metadata: { source: "thread-title", gadgetId: this.ctx.id.toString(), chatId },
       });
 
+      if (this.ownerId) {
+        await this.users.get(this.users.idFromString(this.ownerId)).consumeModelRequest(modelConfig);
+      }
       let result = await completeText(model, {
         // TODO: Is there a better way to convince the LLM just to summarize and not to follow
         //   instructions in the user message? I tried putting the paragraph in the system
@@ -10984,6 +10997,9 @@ class OverseerImpl implements AgentHooks {
         metadata: { source: "gadget-title", gadgetId: this.ctx.id.toString(), chatId },
       });
 
+      if (this.ownerId) {
+        await this.users.get(this.users.idFromString(this.ownerId)).consumeModelRequest(modelConfig);
+      }
       let gadgetTitle = await completeText(model, {
         prompt: "Below is the log of a chat session that led to a coding agent writing " +
                 "code for a small application. Based on the conversation, please generate " +
@@ -14254,6 +14270,8 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     let chatMeta = await retryOnDoReset(
         () => this.#clientUser.getChatContext(modelId), this.impl.logger);
     let props: AiModelGatekeeperProps = {
+      entitlementUserId: chatMeta.profile.id,
+      entitlementModelId: modelId,
       displayName: chatMeta.aiModel!.profile.name,
       config: chatMeta.aiModel!.config,
       initiator: this.impl.gadgetAuthorFor(chatMeta.profile),

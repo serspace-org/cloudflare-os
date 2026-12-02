@@ -22,10 +22,12 @@ async function click(label: string) {
   await act(async () => { button!.click() })
 }
 
+const usage = { used: 1, limit: 5, remaining: 4, resetAt: '2026-01-01T00:00:00.000Z' }
+
 function mockAdmin() {
   return {
     listUsers: vi.fn().mockResolvedValue({ users: [{ id: 'person', name: 'Person', isAdmin: false }] }),
-    getUserModelEntitlement: vi.fn().mockResolvedValue({ policy: null, models: [] }),
+    getUserModelEntitlement: vi.fn().mockResolvedValue({ policy: null, models: [], usage }),
     setUserModelEntitlement: vi.fn().mockResolvedValue(undefined),
   }
 }
@@ -39,6 +41,7 @@ describe('AdminEntitlementsPanel', () => {
     await click('Save policy')
     expect(api.setUserModelEntitlement).toHaveBeenCalledWith('person', { allowedModelIds: [], dailyCallLimit: 0 })
     expect(container.textContent).toContain('Policy saved.')
+    expect(container.textContent).toContain('Legacy deployment defaults')
   })
 
   it('requires confirmation before restoring legacy defaults', async () => {

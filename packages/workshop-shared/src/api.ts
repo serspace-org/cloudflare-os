@@ -2060,6 +2060,7 @@ export type UserModelEntitlement = {
 export type AdminUserEntitlementView = {
   policy: UserModelEntitlement | null;
   models: AiChatAuthorInfo[];
+  usage: { used: number; limit: number | null; remaining: number | null; resetAt: string };
 };
 
 /** Options for AdminApi.listUsers(). */

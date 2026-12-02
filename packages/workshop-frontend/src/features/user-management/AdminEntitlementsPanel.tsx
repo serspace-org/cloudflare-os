@@ -72,6 +72,12 @@ function PolicyEditor({ admin, userId }: { admin: RpcStub<AdminApi>; userId: str
     <p role="status">{message}</p>
     {!view ? <p>Loading policy…</p> : <>
       <p className="text-sm">{view.policy === null ? 'Legacy deployment defaults: no per-user policy assigned.' : 'An explicit per-user policy is assigned.'}</p>
+      {view.policy !== null && (
+        <p className="text-sm text-kumo-subtle">
+          {view.usage.used} of {view.usage.limit} calls used today; resets at {new Date(view.usage.resetAt).toLocaleString()}.
+          Each agent turn or model request counts as one call.
+        </p>
+      )}
       <fieldset disabled={busy} className="space-y-2">
         <legend>Allowed models (none selected denies all models)</legend>
         {[...view.models.map(model => ({ id: model.id, label: model.name })), ...missing.map(id => ({ id, label: `${id} (unavailable — remove before saving)` }))].map(model =>
@@ -84,7 +90,7 @@ function PolicyEditor({ admin, userId }: { admin: RpcStub<AdminApi>; userId: str
           <input aria-label="Daily call cap" type="number" min="0" max="1000000" step="1" value={limit}
             className="block border rounded p-2 bg-transparent" onChange={event => setLimit(event.target.value)} />
         </label>
-        <p className="text-sm text-kumo-subtle">This draft currently stores the cap; call-count enforcement is not yet implemented.</p>
+        <p className="text-sm text-kumo-subtle">Saving assigns the allowlist and daily cap immediately; the cap is enforced server-side and resets at UTC midnight.</p>
         <button className="border rounded px-3 py-2" onClick={() => void save()}>Save policy</button>
       </fieldset>
       <button disabled={busy} className="underline" onClick={() => setRestore(!restore)}>Restore legacy defaults…</button>
