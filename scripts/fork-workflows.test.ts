@@ -26,8 +26,15 @@ const FORK_ONLY = ["sync-upstream.yml"];
 // something other than a person pressing Run workflow can start it. Allowed only where the fork
 // wants the run: its own CI, its own labels, and the wider Google Docs tests -- the same suite as
 // ci.yml's Google leg over more seeds, with no cron, no secrets and a path scope.
-// sync-upstream.yml is dispatch-only by design.
-const TRIGGERS_WANTED_ON_FORK = ["ci.yml", "google-wider-tests.yml", "label-pr.yml"];
+//
+// sync-upstream.yml also takes `pull_request_review`, because approving a sync candidate is how a
+// sync is promoted (docs/fork-automation.md): it is the fork's own merge button, so the run is
+// wanted. It still cannot fire unprompted -- a review is a person acting -- and its promote job
+// re-verifies the candidate from the refs rather than trusting the event, on top of requiring the
+// reviewer to hold write access.
+const TRIGGERS_WANTED_ON_FORK = [
+  "ci.yml", "google-wider-tests.yml", "label-pr.yml", "sync-upstream.yml",
+];
 
 // workshop-evals-pr.yml keeps upstream's `on:` verbatim: its two duplicated `paths:` lists are
 // long and move whenever upstream adds an eval-relevant source path, and rewriting them here

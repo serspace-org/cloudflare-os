@@ -127,6 +127,9 @@ const EXPECTED: Record<string, ExpectedArea> = {
   // vitest-task.test.ts pins the shared declaration.
   // `property-runs.ts` reads FAST_CHECK_SEED inside the `test` task of whichever package runs a
   // property suite. Every generated test task declares it, which vitest-task.test.ts pins too.
+  // `sync-upstream.ts` is a fork-automation entry point run by hand and by sync-upstream.yml: its
+  // CLOUDFLARE_* and SYNC_RESOLVER_* reads configure the conflict resolver
+  // (docs/fork-automation.md) and never reach a build.
   scripts: {
     forwarded: [
       "FAST_CHECK_SEED",
@@ -137,10 +140,13 @@ const EXPECTED: Record<string, ExpectedArea> = {
       "CF_ACCESS_AUD", "CF_ACCESS_ISS", "CF_AI_GATEWAY", "CF_AI_GATEWAY_ACCOUNT_ID",
       "CF_AI_GATEWAY_API_TOKEN", "CF_AI_GATEWAY_PROVIDERS", "CF_AI_GATEWAY_USE_BINDING",
       "CI_COMMIT_SHA", "CI_PIPELINE_IID", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN",
-      "CLOUDFLARE_OS_DEPLOYMENT", "GITHUB_REPOSITORY", "GITHUB_TOKEN", "PREVIEW_ADMIN_CONFIG_SEED", "PREVIEW_ADMINS",
+      "CLOUDFLARE_GATEWAY_ID",
+      "CLOUDFLARE_OS_DEPLOYMENT", "GITHUB_REPOSITORY", "GITHUB_TOKEN",
+      "PREVIEW_ADMIN_CONFIG_SEED", "PREVIEW_ADMINS",
       "PREVIEW_FLAGSHIP_APP_ID",
       "PREVIEW_GITHUB_CLIENT_ID", "PREVIEW_GITHUB_CLIENT_SECRET", "PREVIEW_NAME", "PREVIEW_PR_NUMBER",
-      "PREVIEW_WORKERS_DEV_HOST", "PREVIEW_WRANGLER", "VITE_BACKEND_HOST",
+      "PREVIEW_WORKERS_DEV_HOST", "PREVIEW_WRANGLER",
+      "SYNC_RESOLVER_COMMAND", "SYNC_RESOLVER_MODEL", "VITE_BACKEND_HOST",
       // Read by `vp/concurrency.ts` in the wrapper before `vp` starts, never inside a task.
       "VP_RUN_CONCURRENCY_LIMIT",
     ],

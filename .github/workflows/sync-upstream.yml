@@ -1,104 +1,231 @@
 name: Sync upstream
 
-# Fork-only: rebases the serspace patch stack onto cloudflare/cloudflare-os main.
+# Fork-only, and the whole upstream sync: rebase the serspace patch stack onto
+# cloudflare/cloudflare-os main, resolve any conflicts with an agent, and open a pull request.
 #
-# mode=check (default): rebase in the runner, push the result as a sync/cloudflare-* branch,
-# and dispatch CI on it. serspace is not touched; promote by re-running with mode=apply.
-# mode=apply: same rebase, then force-push serspace (with lease) and dispatch CI on it.
+# Two human actions, no modes:
 #
-# Conflicts are never auto-resolved: the run fails with the stopped commit and conflicted
-# files in the job summary, and the stack is resolved locally (see docs/fork-automation.md).
+#   1. Actions -> Sync upstream -> Run workflow. Nothing to sync exits green. Otherwise the stack
+#      is replayed onto upstream/main -- conflicts handed to the resolver agent under
+#      .github/sync-resolver.md -- and pushed as a `sync/cloudflare-*` candidate with a pull
+#      request and CI. serspace is untouched.
+#   2. Approve that pull request. The `promote` job below then fast-forwards serspace to the
+#      candidate by force-push (with a lease), dispatches CI, and closes the pull request.
+#
+# Approval is the merge button: approving promotes, and no merge commit is ever created. The
+# candidate must NOT be merged -- `serspace` is upstream/main plus one commit per fork feature,
+# and every merge flavour either adds a merge commit or duplicates the stack. See
+# docs/fork-automation.md.
 
 on:
   workflow_dispatch:
-    inputs:
-      mode:
-        description: "check: push a sync branch only. apply: force-push serspace."
-        type: choice
-        options: [check, apply]
-        default: check
+  pull_request_review:
+    types: [submitted]
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
+
+env:
+  NODE_VERSION: "24.19.0"
+  # Pinned, as in bonk.yml -- but to 2.x, not bonk's 1.19.6. The resolver's permission rules and
+  # CLI flags are v2 shapes (`permissions` rules, --standalone/--auto/--archived), and v2 ignores
+  # the OPENCODE_CONFIG_CONTENT that bonk's 1.x config relies on, so the pins are not
+  # interchangeable. Bump this and the version you test locally together.
+  OPENCODE_VERSION: "2.3.2"
 
 jobs:
-  rebase:
-    name: Rebase stack onto upstream
-    if: github.repository == 'serspace-org/cloudflare-os'
+  sync:
+    name: Rebase onto upstream and open a pull request
+    if: github.repository == 'serspace-org/cloudflare-os' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # The agent gets a long leash for a hard rebase, but not an unbounded one.
+    timeout-minutes: 60
+    concurrency:
+      # Two syncs at once would publish candidates over each other.
+      group: sync-upstream
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      # The dispatched ref, not `serspace`: this checkout supplies the tooling and the resolver
+      # contract, while the stack being rebased is read from the remote (origin/serspace onto
+      # upstream/main) regardless of what is checked out. So dispatching this on a branch is how
+      # you test or iterate on the sync, and dispatching it on `serspace` -- the default -- is the
+      # ordinary sync. Only someone with write access can dispatch a workflow at all.
+      - name: Check out the dispatched ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Configure git and fetch upstream
+        run: |
+          git remote add upstream https://github.com/cloudflare/cloudflare-os.git
+          git fetch --no-tags upstream main
+          # The replayed commits keep their authors and take this identity as committer, the same
+          # as a local sync; `git rebase --continue` refuses to run without one.
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          echo "Sync tooling from \`$GITHUB_REF_NAME\`." >> "$GITHUB_STEP_SUMMARY"
+
+      # scripts/sync-upstream.ts runs under plain node with no dependencies installed, and the
+      # agent is forbidden from installing any: this job resolves text, and ci.yml on the candidate
+      # branch is what establishes that the result builds and passes.
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install opencode
+        run: |
+          curl -fsSL https://opencode.ai/install | VERSION="$OPENCODE_VERSION" bash
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+
+      - name: Rebase, resolve conflicts and open a pull request
+        id: sync
+        env:
+          # Inference goes through Cloudflare AI Gateway, as the app itself does
+          # (docs/ai-gateway-billing.md). These are the fork's own gateway: bonk's credentials
+          # belong to Cloudflare, and its OIDC endpoint is a Cloudflare worker.
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_AI_GATEWAY_ACCOUNT_ID }}
+          CLOUDFLARE_GATEWAY_ID: ${{ secrets.CF_AI_GATEWAY_NAME }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_AI_GATEWAY_TOKEN }}
+          # Names a model the gateway serves, in opencode's provider/model#variant form; the
+          # script defaults to one when this is unset.
+          SYNC_RESOLVER_MODEL: ${{ vars.SYNC_RESOLVER_MODEL }}
+          # The script pushes only `sync/cloudflare-*` and opens the pull request with gh.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          # Log outside the checkout: the agent works in that tree and has no business reading
+          # this, and a stray untracked file in the repository root is noise either way.
+          log="$RUNNER_TEMP/sync.log"
+          node scripts/sync-upstream.ts --resolve --pr 2>&1 | tee "$log"
+          branch="$(sed -n 's/^Prepared branch: //p' "$log" | tail -1)"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
+      - name: Dispatch CI on the candidate
+        if: steps.sync.outputs.branch != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          branch="${{ steps.sync.outputs.branch }}"
+          # Pushes made with GITHUB_TOKEN do not trigger push workflows; dispatch CI explicitly.
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
+          {
+            echo "## Candidate \`$branch\`"
+            echo
+            echo 'CI dispatched. **Approve the pull request to promote it** -- that force-pushes'
+            echo 'serspace to this candidate. Do not merge it: every merge flavour either adds a'
+            echo 'merge commit or duplicates the stack.'
+            case "$branch" in
+              *-resolved)
+                echo
+                echo 'Conflicts were resolved by an agent. Read the range-diff in the pull request'
+                echo 'body first: green CI proves the result builds, not that the agent kept the'
+                echo "fork's intent." ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report nothing to sync
+        if: steps.sync.outputs.branch == ''
+        run: |
+          echo "Already on top of upstream/main; nothing to sync." >> "$GITHUB_STEP_SUMMARY"
+
+  promote:
+    name: Promote an approved candidate
+    # Approving a sync candidate is the promotion. Everything about the candidate is re-verified
+    # from the refs in the step below, so these conditions only decide whether to start a runner.
+    if: >-
+      github.repository == 'serspace-org/cloudflare-os' &&
+      github.event_name == 'pull_request_review' &&
+      github.event.review.state == 'approved' &&
+      github.event.pull_request.base.ref == 'serspace' &&
+      startsWith(github.event.pull_request.head.ref, 'sync/cloudflare-')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: sync-upstream-promote
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
     steps:
+      # First, before the checkout: `pull_request_review` runs privileged, and an approval from
+      # someone without write access must not be able to move serspace. Approval by the pull
+      # request's own author is GitHub's business, not this job's -- anyone with write access can
+      # already force-push serspace, so what protects the stack is the verification below.
+      - name: Verify the reviewer has write access
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REVIEWER: ${{ github.event.review.user.login }}
+        run: |
+          permission=$(gh api "repos/$GH_REPO/collaborators/$REVIEWER/permission" --jq '.permission')
+          if [[ ! "$permission" =~ ^(admin|maintain|write)$ ]]; then
+            echo "$REVIEWER has '$permission'; promoting a sync requires write access."
+            exit 1
+          fi
+
       - name: Check out serspace
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: serspace
           fetch-depth: 0
 
-      - name: Fetch upstream
+      - name: Require green CI on the candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # The candidate's own CI, not the base branch's: a sync is only as good as the run on the
+          # replayed tree. Anything other than a completed, successful set of runs stops the
+          # promotion -- including no runs at all, which means CI never got dispatched.
+          conclusions=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100" \
+            --jq '[.workflow_runs[] | select(.name == "CI") | .conclusion] | @csv')
+          echo "CI conclusions for $HEAD_SHA: ${conclusions:-none}"
+          if [[ -z "$conclusions" ]]; then
+            echo "No CI run found for the candidate; dispatch CI on it and approve again."
+            exit 1
+          fi
+          if [[ "$conclusions" == *null* || "$conclusions" == *failure* || "$conclusions" == *cancelled* \
+             || "$conclusions" == *timed_out* ]]; then
+            echo "The candidate's CI is not green."
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Promote the candidate to serspace
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
           git remote add upstream https://github.com/cloudflare/cloudflare-os.git
           git fetch --no-tags upstream main
+          node scripts/sync-upstream.ts --promote "$BRANCH"
 
-      - name: Rebase with autosquash
-        id: rebase
+      - name: Dispatch CI on serspace and close the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          PR: ${{ github.event.pull_request.number }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          base="$(git rev-parse origin/serspace)"
-          upstream="$(git rev-parse upstream/main)"
-          echo "base=$base" >> "$GITHUB_OUTPUT"
-          echo "branch=sync/cloudflare-${base:0:8}-${upstream:0:8}" >> "$GITHUB_OUTPUT"
-          if git merge-base --is-ancestor "$upstream" "$base"; then
-            echo "Already on top of upstream/main; nothing to do." >> "$GITHUB_STEP_SUMMARY"
-            echo "up_to_date=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "up_to_date=false" >> "$GITHUB_OUTPUT"
-          if ! GIT_SEQUENCE_EDITOR=true git -c rerere.enabled=false -c core.editor=true \
-              rebase -i --autosquash upstream/main; then
-            {
-              echo "## Rebase conflict — resolve locally"
-              echo
-              echo "Stopped at: \`$(git rebase --show-current-patch 2>/dev/null | head -2 | tail -1 || echo unknown)\`"
-              echo
-              echo "Conflicted files:"
-              git diff --name-only --diff-filter=U | sed 's/^/- `/; s/$/`/'
-              echo
-              echo 'Run locally: `git fetch upstream && git rebase -i --autosquash upstream/main`,'
-              echo 'resolve inside the topic commit it stops on, test, then'
-              echo '`git push --force-with-lease origin serspace`.'
-            } >> "$GITHUB_STEP_SUMMARY"
-            git rebase --abort
-            exit 1
-          fi
+          gh workflow run ci.yml --repo "$GH_REPO" --ref serspace
+          gh pr comment "$PR" --repo "$GH_REPO" --body \
+            "Promoted: \`serspace\` now points at this candidate (force-push with a lease, so no merge commit). Everyone: \`git fetch && git reset --hard origin/serspace\`."
+          gh pr close "$PR" --repo "$GH_REPO" --delete-branch
           {
-            echo "## Rebase clean"
+            echo "## serspace promoted"
             echo
-            echo "Stack after rebase:"
-            git log --format='- `%h` %s' upstream/main..HEAD
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Push sync branch and dispatch CI
-        if: steps.rebase.outputs.up_to_date == 'false'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          branch="${{ steps.rebase.outputs.branch }}"
-          git push --force origin "HEAD:refs/heads/$branch"
-          # Pushes made with GITHUB_TOKEN do not trigger push workflows; dispatch CI explicitly.
-          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
-          echo "CI dispatched on \`$branch\`." >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Promote to serspace
-        if: steps.rebase.outputs.up_to_date == 'false' && inputs.mode == 'apply'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          git push --force-with-lease=serspace:${{ steps.rebase.outputs.base }} origin HEAD:serspace
-          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref serspace
-          {
-            echo "## serspace updated"
+            echo "From candidate \`$BRANCH\`, approved by @${{ github.event.review.user.login }}."
             echo
             echo 'Team: `git fetch && git reset --hard origin/serspace`.'
           } >> "$GITHUB_STEP_SUMMARY"

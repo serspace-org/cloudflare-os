@@ -22,6 +22,9 @@ function fixture(t: { after: (fn: () => void) => void }) {
   git("config", "commit.gpgsign", "false");
   writeFileSync(join(repo, ".gitignore"), ".worktrees/\n");
   writeFileSync(join(repo, "shared.txt"), "base\n");
+  // --resolve reads the committed resolver contract and refuses to run without it.
+  mkdirSync(join(repo, ".github"));
+  writeFileSync(join(repo, ".github", "sync-resolver.md"), "Finish the rebase.\n");
   git("add", ".");
   git("commit", "-m", "base");
   const base = git("rev-parse", "HEAD");
@@ -232,7 +235,7 @@ test("pr publishes the candidate and targets the fork explicitly", (t) => {
   for (const call of calls.slice(1)) assert.match(call, /^--repo serspace-org\/cloudflare-os /);
   assert.ok(calls.some((c) => c.includes(`pr create --base serspace --head ${branch}`)), calls.join(" | "));
   assert.match(result.stdout, /Opened: https:\/\/github.com\/serspace-org\/cloudflare-os\/pull\/99/);
-  assert.match(result.stdout, /Do not merge it/);
+  assert.match(result.stdout, /Approve it to promote it/);
 });
 
 test("pr reuses an open pull request instead of failing on a second run", (t) => {
@@ -263,7 +266,7 @@ test("pr refuses rehearsal overrides, unusable gh and an unreadable origin, befo
   const unauthenticated = spawnSync(process.execPath, [script, "--repo", repo, "--no-fetch", "--pr"],
     { encoding: "utf8", env: { ...process.env, ...path } });
   assert.equal(unauthenticated.status, 2);
-  assert.match(unauthenticated.stderr, /needs an authenticated GitHub CLI/);
+  assert.match(unauthenticated.stderr, /need an authenticated GitHub CLI/);
 
   stub(ghStub());
   git("remote", "set-url", "origin", "/srv/git/not-a-github-remote");
@@ -288,4 +291,188 @@ test("pr pushes nothing when the rebase conflicts", (t) => {
   assert.equal(spawnSync("git", ["-C", bare, "branch"], { encoding: "utf8" }).stdout.trim(), "");
   assert.deepEqual(recorded().map((c) => c.trim()), ["auth status"]);
   assert.deepEqual(readdirSync(join(repo, ".worktrees")), []);
+});
+
+// --resolve runs whatever SYNC_RESOLVER_COMMAND names inside the stopped worktree, so the tests
+// drive the real conflict path with a shell script standing in for the agent. The resolution is
+// verified mechanically either way, which is the behaviour worth pinning here.
+function resolving(repo: string, resolver: string) {
+  return (...args: string[]) => spawnSync(process.execPath, [script, "--repo", repo, ...args], {
+    encoding: "utf8",
+    env: { ...process.env, SYNC_RESOLVER_COMMAND: resolver },
+  });
+}
+
+test("resolve finishes a conflicted rebase inside the topic commit it stopped on", (t) => {
+  const { repo, git, diverge } = fixture(t);
+  const { upstream } = diverge(true);
+  const run = resolving(repo,
+    "printf 'fork\\nupstream\\n' > shared.txt && git add shared.txt && git rebase --continue");
+  const result = run("--no-fetch", "--resolve");
+  assert.equal(result.status, 0, result.stderr);
+  // --resolve implies --prepare, and a resolved candidate is named so it cannot be mistaken for
+  // a clean one.
+  const branch = result.stdout.match(/Prepared branch: (.+)/)?.[1];
+  assert.ok(branch, result.stdout);
+  assert.match(branch, /-resolved$/);
+  assert.match(result.stdout, /Resolved rebase/);
+  // The fix landed in the fork commit, not in a commit of its own on top.
+  assert.equal(git("log", "--format=%s", `${upstream}..${branch}`), "fork customization");
+  assert.equal(git("rev-parse", `${branch}^1`), upstream);
+  const tree = result.stdout.match(/Worktree: (.+)/)?.[1];
+  assert.ok(tree);
+  assert.equal(readFileSync(join(tree, "shared.txt"), "utf8"), "fork\nupstream\n");
+});
+
+test("resolve keeps nothing when the resolver leaves the rebase unfinished", (t) => {
+  const { repo, git, diverge } = fixture(t);
+  const { fork } = diverge(true);
+  const result = resolving(repo, "exit 1")("--no-fetch", "--resolve");
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /left the rebase unfinished/);
+  assert.match(result.stderr, /^Still conflicted:\nshared.txt$/m);
+  assert.equal(git("rev-parse", "HEAD"), fork);
+  assert.equal(git("status", "--porcelain"), "");
+  assert.deepEqual(readdirSync(join(repo, ".worktrees")), []);
+  assert.doesNotMatch(git("branch", "--format=%(refname)"), /sync\//);
+});
+
+test("resolve rejects a resolution that drops a fork commit", (t) => {
+  const { repo, git, diverge } = fixture(t);
+  const { fork } = diverge(true);
+  // `--skip` is the shortest way to a clean, merge-free, upstream-based stack that has silently
+  // thrown the fork's feature away.
+  const result = resolving(repo, "git rebase --skip")("--no-fetch", "--resolve");
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /does not preserve the fork's commits/);
+  assert.match(result.stderr, /- fork customization/);
+  assert.equal(git("rev-parse", "HEAD"), fork);
+  assert.deepEqual(readdirSync(join(repo, ".worktrees")), []);
+});
+
+test("resolve rejects a resolution that leaves uncommitted changes", (t) => {
+  const { repo, git, diverge } = fixture(t);
+  const { fork } = diverge(true);
+  const result = resolving(repo,
+    "printf 'fork\\nupstream\\n' > shared.txt && git add shared.txt && git rebase --continue &&" +
+    " printf 'stray\\n' > shared.txt")("--no-fetch", "--resolve");
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /left uncommitted changes/);
+  assert.equal(git("rev-parse", "HEAD"), fork);
+  assert.deepEqual(readdirSync(join(repo, ".worktrees")), []);
+});
+
+test("a conflict without --resolve points at the resolver instead of running it", (t) => {
+  const { repo, git, diverge } = fixture(t);
+  diverge(true);
+  const result = resolving(repo, "exit 77")("--no-fetch");
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /re-run with --resolve/);
+  assert.doesNotMatch(result.stdout, /Resolver:/);
+  assert.equal(git("status", "--porcelain"), "");
+});
+
+test("pr marks a resolved candidate as resolved, in the branch and the pull request", (t) => {
+  const { repo, git, diverge } = fixture(t);
+  diverge(true);
+  const { bare, stub, recorded, path } = publishable(repo, git, t);
+  stub(ghStub());
+  const result = spawnSync(process.execPath, [script, "--repo", repo, "--no-fetch", "--pr", "--resolve"], {
+    encoding: "utf8",
+    env: {
+      ...process.env, ...path,
+      SYNC_RESOLVER_COMMAND:
+        "printf 'fork\\nupstream\\n' > shared.txt && git add shared.txt && git rebase --continue",
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const branch = result.stdout.match(/Prepared branch: (.+)/)?.[1];
+  assert.ok(branch, result.stdout);
+  assert.match(branch, /-resolved$/);
+  const remote = spawnSync("git", ["-C", bare, "branch", "--format=%(refname:short)"], { encoding: "utf8" }).stdout;
+  assert.deepEqual(remote.trim().split("\n"), [branch]);
+  assert.ok(recorded().some((c) => c.includes(`pr create --base serspace --head ${branch}`)), recorded().join(" | "));
+  assert.match(result.stdout, /Approve it to promote it/);
+});
+
+test("resolve refuses to start without the AI Gateway credentials", (t) => {
+  const { repo, git, diverge } = fixture(t);
+  diverge(true);
+  const env = { ...process.env };
+  // Explicit, so the result does not depend on what the developer happens to have exported.
+  for (const name of ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID", "CLOUDFLARE_API_TOKEN",
+    "SYNC_RESOLVER_COMMAND", "SYNC_RESOLVER_MODEL"]) delete env[name];
+  const result = spawnSync(process.execPath, [script, "--repo", repo, "--no-fetch", "--resolve"],
+    { encoding: "utf8", env });
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /cloudflare-ai-gateway\/anthropic\/claude-opus-5 needs the AI Gateway credentials/);
+  assert.match(result.stderr, /missing: CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_GATEWAY_ID, CLOUDFLARE_API_TOKEN/);
+  assert.equal(git("status", "--porcelain"), "");
+  assert.deepEqual(readdirSync(join(repo, ".worktrees")), []);
+});
+
+// --promote is the only path that moves serspace, so these pin what it refuses. The fixture's
+// `origin` pushes to a local bare repository, so a promotion is observable there.
+function promotable(t: { after: (fn: () => void) => void }) {
+  const { repo, git, diverge, base } = fixture(t);
+  const { fork, upstream } = diverge();
+  const { bare, stub, path } = publishable(repo, git, t);
+  stub(ghStub());
+  // Publish a real candidate first: serspace and the candidate branch both exist on the remote.
+  const published = spawnSync(process.execPath, [script, "--repo", repo, "--no-fetch", "--pr"],
+    { encoding: "utf8", env: { ...process.env, ...path } });
+  assert.equal(published.status, 0, published.stderr);
+  const branch = published.stdout.match(/Prepared branch: (.+)/)?.[1];
+  assert.ok(branch, published.stdout);
+  spawnSync("git", ["-C", repo, "push", "origin", `${fork}:refs/heads/serspace`], { encoding: "utf8" });
+  const remote = (ref: string) =>
+    spawnSync("git", ["-C", bare, "rev-parse", ref], { encoding: "utf8" }).stdout.trim();
+  const run = (...args: string[]) => spawnSync(process.execPath, [script, "--repo", repo, ...args],
+    { encoding: "utf8", env: { ...process.env, ...path } });
+  return { repo, git, run, branch, remote, bare, base, fork, upstream };
+}
+
+test("promote fast-forwards serspace to the candidate", (t) => {
+  const { run, branch, remote, fork } = promotable(t);
+  assert.equal(remote("serspace"), fork);
+  const result = run("--no-fetch", "--promote", branch);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(remote("serspace"), remote(branch));
+  assert.notEqual(remote("serspace"), fork);
+  assert.match(result.stdout, /serspace is now \w+ \(was \w+\)/);
+  assert.match(result.stdout, /git reset --hard origin\/serspace/);
+  // Idempotent: a second promotion of the same candidate is a no-op, not a failure.
+  const again = run("--no-fetch", "--promote", branch);
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, /already this commit/);
+});
+
+test("promote refuses a branch that is not a sync candidate", (t) => {
+  const { run, remote, fork } = promotable(t);
+  for (const ref of ["serspace", "main", "../serspace", "sync/upstream-20261103"]) {
+    const result = run("--no-fetch", "--promote", ref);
+    assert.equal(result.status, 2, `${ref}: ${result.stdout}`);
+    assert.match(result.stderr, /not a sync candidate/);
+  }
+  assert.equal(remote("serspace"), fork);
+});
+
+test("promote refuses a candidate that is not on upstream or has lost a commit", (t) => {
+  const { git, run, remote, base, fork, upstream } = promotable(t);
+  // A candidate predating the upstream commit: upstream/main is not an ancestor of it.
+  git("branch", "sync/cloudflare-stale-base", base);
+  git("push", "origin", "sync/cloudflare-stale-base");
+  const stale = run("--no-fetch", "--promote", "sync/cloudflare-stale-base");
+  assert.equal(stale.status, 2, stale.stdout);
+  assert.match(stale.stderr, /upstream\/main is not an ancestor/);
+
+  // A candidate sitting on upstream but carrying none of the fork's commits.
+  git("branch", "sync/cloudflare-empty-stack", upstream);
+  git("push", "origin", "sync/cloudflare-empty-stack");
+  const dropped = run("--no-fetch", "--promote", "sync/cloudflare-empty-stack");
+  assert.equal(dropped.status, 2, dropped.stdout);
+  assert.match(dropped.stderr, /does not carry serspace's stack/);
+  assert.match(dropped.stderr, /- fork customization/);
+
+  assert.equal(remote("serspace"), fork, "serspace untouched by either refusal");
 });

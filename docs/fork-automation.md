@@ -25,7 +25,7 @@ enforces both.
 | `preview.yml` | Upstream-only deployment infrastructure. | `workflow_dispatch` only — upstream's nightly sweep cron is dropped. |
 | `workshop-evals.yml` | Upstream-only paid inference and reporting. | `workflow_dispatch` only (as upstream). |
 | `workshop-evals-pr.yml` | Upstream-only paid inference and reporting. | **As upstream.** Reviewed exception: its two duplicated `paths:` lists move whenever upstream adds an eval-relevant source path, and rewriting them here would conflict on every sync for a list the fork does not care about. Reachable only by a fork pull request touching those paths; every job carries the guard. |
-| `sync-upstream.yml` | Fork-only triggered rebase of the serspace patch stack onto upstream main. | `workflow_dispatch` only, guarded to `serspace-org/cloudflare-os`. |
+| `sync-upstream.yml` | Fork-only triggered rebase of the serspace patch stack onto upstream main, including the agent-assisted conflict resolution in [Resolving conflicts with an agent](#resolving-conflicts-with-an-agent). | `workflow_dispatch` only, both jobs guarded to `serspace-org/cloudflare-os`. |
 
 ## The patch-stack invariant
 
@@ -51,21 +51,148 @@ The first command must succeed and the second must print nothing.
 
 ## Triggered sync (sync-upstream.yml)
 
-The **Sync upstream** workflow (Actions → Sync upstream → Run workflow) performs the rebase in CI:
+One action, two human steps, no modes.
 
-- **mode=check** (default): rebases the stack (with `--autosquash`, so `fixup!` commits fold into
-  their topic commits), pushes the result as a `sync/cloudflare-*` branch, and dispatches CI on it.
-  `serspace` is untouched. When that CI is green, re-run with mode=apply.
-- **mode=apply**: repeats the rebase and force-pushes `serspace` (with a lease on the commit it
-  started from, so a concurrent push aborts it), then dispatches CI on `serspace`. Everyone must
-  then `git fetch && git reset --hard origin/serspace`.
+**1. Actions → Sync upstream → Run workflow.** The workflow rebases the stack onto
+`upstream/main` with `--autosquash`, so `fixup!` commits fold into their topic commits. If
+`serspace` is already on top of upstream the run **exits green** with "nothing to sync" in the job
+summary and does nothing else. Otherwise the replayed stack is pushed as a `sync/cloudflare-*`
+branch, a pull request is opened against `serspace`, and CI is dispatched on the branch.
+`serspace` is not touched. Conflicts are handed to the resolver agent — see [Resolving conflicts
+with an agent](#resolving-conflicts-with-an-agent) — and a candidate whose conflicts an agent
+resolved is named `sync/cloudflare-*-resolved` and carries the resolution in its pull request body.
 
-The workflow never resolves conflicts: a conflicted rebase fails with the stopped commit and the
-conflicted files in the job summary. Resolve locally — `git fetch upstream && git rebase -i
---autosquash upstream/main`, fix inside the topic commit the rebase stops on so the resolution
-becomes part of that patch, run the affected tests, and `git push --force-with-lease origin
-serspace`. Keep `rerere` out of rebases (`-c rerere.enabled=false`): stale recorded resolutions
-from old merge-based syncs can silently revert fork changes.
+**2. Approve that pull request.** Approval is the promotion: the workflow's `promote` job
+fast-forwards `serspace` to the candidate by force-push with a lease, dispatches CI on `serspace`,
+then comments on the pull request and closes it, deleting the branch. Everyone must then
+`git fetch && git reset --hard origin/serspace`.
+
+Before it moves anything, `promote` re-establishes the invariant from the refs rather than trusting
+whatever produced the branch — the branch name is a `sync/cloudflare-*` candidate, `upstream/main`
+is an ancestor of it, it carries no merge commits, and it carries exactly the fork commits
+`serspace` has today — and separately requires the reviewer to hold write access and the
+candidate's own CI to be green. Any of those failing stops the promotion with nothing pushed. The
+lease means a concurrent push to `serspace` aborts the promotion instead of discarding it.
+
+### Why the candidate is never merged
+
+Approval, not the merge button. `serspace` is *old upstream + the stack*; the candidate is *new
+upstream + the same stack replayed as new commits*, so `serspace`'s commits are not ancestors of
+the candidate and no merge flavour reaches the state we want:
+
+| | Result |
+| --- | --- |
+| Create a merge commit | A merge commit on `serspace`: fork and upstream work interleaved, and the next sync has to replay a merge. |
+| Rebase and merge | The candidate's commits replayed on top of `serspace`, which already has them — the stack, twice. |
+| Squash and merge | One commit containing the whole upstream delta and the whole stack. |
+
+A force-push is the only operation that leaves `serspace` *equal* to the reviewed candidate, which
+is why promotion is a push and the pull request is a review-and-CI artifact. Requiring linear
+history on `serspace` and disabling the merge-commit button (see [Repository
+settings](#repository-settings)) make the wrong path unreachable rather than merely discouraged.
+
+### Resolving by hand instead
+
+The agent is not a prerequisite. `git fetch upstream && git rebase -i --autosquash upstream/main`,
+fix inside the topic commit the rebase stops on so the resolution becomes part of that patch, run
+the affected tests, and `git push --force-with-lease origin serspace`. Keep `rerere` out of
+rebases (`-c rerere.enabled=false`): stale recorded resolutions from old merge-based syncs can
+silently revert fork changes.
+
+## Resolving conflicts with an agent
+
+A conflicted sync is the one part of this pipeline that always needed a person, and it is the part
+that blocks everything behind it. The sync workflow — and `pnpm sync:upstream --resolve` locally —
+hands the stopped rebase to an AI agent (opencode, pinned in the workflow) and
+turns the conflict into something reviewable instead of something to schedule. Inference goes
+through Cloudflare AI Gateway, like bonk's agent and like the application's own model calls
+([ai-gateway-billing.md](./ai-gateway-billing.md)) — no provider is called directly.
+
+The agent's instructions are a committed file, `.github/sync-resolver.md`, so they are reviewed and
+survive a sync like everything else here. They say what this document says: resolve inside the
+topic commit the rebase stopped on, never merge, never drop or reorder a commit, keep the fork's
+narrowed `on:` blocks when a workflow conflicts, never weaken a test or a guard to clear a
+conflict, and stop rather than guess.
+
+**Instructions are not a guarantee, so the result is verified mechanically.** After the agent
+exits, `scripts/sync-upstream.ts` checks, and refuses to publish anything that fails:
+
+1. The rebase is actually finished — no `rebase-merge`/`rebase-apply` state left behind.
+2. The worktree is clean — every resolution is committed, inside the commit it belongs to.
+3. `upstream/main` is an ancestor of the result and `upstream/main..HEAD` contains no merges.
+4. Every fork commit survived: the replayed subjects match the pre-rebase stack's, minus the
+   `fixup!` commits autosquash folded in. This is the check that catches a resolution which
+   silently threw a fork feature away — the failure a clean-looking rebase hides best.
+
+A rejected resolution pushes nothing and keeps no branch; the run fails and names the check that
+rejected it. A passing one is pushed as `sync/cloudflare-<fork SHA>-<upstream SHA>-resolved` — the
+suffix is deliberate, so a resolved candidate can never be confused with, or overwrite, a clean or
+hand-made one — and opened as a pull request whose body carries the conflicted files and a
+per-commit `git range-diff` against the pre-rebase stack. CI is dispatched on the branch.
+
+**A resolved candidate is a proposal, not a sync.** The agent never pushes `serspace`, and
+promotion stays a separate, human action: approving the pull request. Green CI proves the result builds and passes tests; it
+does not prove the agent kept the fork's intent, which is exactly what review is for. Read the
+range-diff before promoting anything.
+
+What the agent is not allowed to do, and why:
+
+- **No dependency install, no application code.** The resolve job sets up Node only, and the
+  contract forbids installing anything. Resolution is a text problem; `ci.yml` on the candidate
+  branch is what establishes compatibility. This also keeps a model-credentialed agent from
+  executing freshly merged upstream code.
+- **No pushing, merging, network or package managers — enforced, not merely asked for.** opencode
+  runs with `--auto` (approve whatever is not explicitly denied, the only workable stance when
+  nothing can answer a prompt) over a generated deny list: `git push`, `git merge`,
+  `git rebase --skip`, `git reset --hard`, `gh`, `curl`, `wget`, `ssh`, `node` and every package
+  manager, plus `webfetch`, `websearch`, `question`, and every directory outside the checkout. The
+  contract's hard rules are mechanical, not advisory.
+- **No inherited local configuration.** Those rules go into a scratch config home the agent is
+  pointed at through `HOME`/`XDG_CONFIG_HOME`, and the run is `--standalone`. opencode v2 reads
+  config from files, not from `OPENCODE_CONFIG_CONTENT` — `opencode debug config` lists the sources
+  it actually honours — and without the scratch home a developer's own `~/.config/opencode` would
+  decide how a sync behaves: locally that meant a different default model and an `edit: ask` rule
+  that auto-rejected every write the agent attempted.
+- **No stale `rerere`.** The agent's own `git` calls inherit `rerere.enabled=false`, empty hooks
+  and no commit signing through `GIT_CONFIG_*`, the same settings the script uses for its own.
+
+Repository state the fork needs for this to work, none of which lives in a committed file. The
+three secrets are the fork's **own** AI Gateway: the identically named ones in `bonk.yml` are
+Cloudflare's, upstream-only, and unavailable here (bonk also authenticates through a Cloudflare
+worker over OIDC, which the fork cannot use at all). Create a gateway in the fork's Cloudflare
+account and add:
+
+- `CF_AI_GATEWAY_ACCOUNT_ID` — the Cloudflare account id, passed to opencode as
+  `CLOUDFLARE_ACCOUNT_ID`.
+- `CF_AI_GATEWAY_NAME` — the gateway's name, passed as `CLOUDFLARE_GATEWAY_ID`.
+- `CF_AI_GATEWAY_TOKEN` — a token for that gateway, passed as `CLOUDFLARE_API_TOKEN`.
+- `SYNC_RESOLVER_MODEL` — an optional repository **variable** naming a model the gateway serves,
+  overriding the default `cloudflare-ai-gateway/anthropic/claude-opus-5`. Gateway model ids carry
+  the upstream provider as well as the model (`.../anthropic/...`); `opencode models
+  cloudflare-ai-gateway` lists the ones available, and an id missing that segment is rejected with
+  "Model unavailable".
+
+The secrets are reachable only from a `workflow_dispatch` run a maintainer started, with no
+untrusted input in the job. The script checks for all three before it rebases anything, so a
+missing one fails with a configuration error rather than an opencode provider error mid-rebase.
+Routing through the gateway also means the usage shows up in the fork's gateway logs and billing
+alongside everything else, instead of on a separate provider account.
+
+The sync job checks out the ref it was dispatched on, not `serspace`: the stack it rebases is read
+from the remote either way, so the checkout only supplies the tooling and the contract. Dispatching
+**Sync upstream** on a branch is therefore how a change to the resolver gets tested in the
+environment that will run it, and dispatching it on `serspace` is the ordinary sync.
+
+Locally, `pnpm sync:upstream --resolve` runs the same path in the disposable worktree, so a local
+resolution and a CI one produce the same history. It implies `--prepare`; add `--pr` to publish.
+`SYNC_RESOLVER_COMMAND` replaces the whole agent invocation (this is also how
+`scripts/sync-upstream.test.ts` exercises the conflict path with no model involved), and
+`SYNC_RESOLVER_MODEL` takes opencode's `provider/model#variant` form, so a reasoning variant is
+`...claude-opus-5#xhigh` with no code change. Keep the version pinned in `sync-upstream.yml` and
+the one you test locally in step: v1 and v2 disagree on both the permission shape and the CLI
+flags, so a config tested against one is untested against the other. Note that
+running an agent over the checkout means running a program that can read and write it — the same
+caveat as any agent, and the reason the verification above does not take its word for anything.
 
 ## Upstream sync checklist
 
@@ -98,7 +225,7 @@ worktree under `.worktrees/` — the same `rebase -i --autosquash` the workflow
 runs, so a local check and a CI sync produce the same history. It preserves your
 current branch, staged/unstaged changes, and untracked files. Without `--pr` it
 never pushes, opens a pull request, changes the deployment submodule pin, or
-moves local `serspace`. Fetching updates remote-tracking refs and Git objects;
+moves local `serspace`; without `--resolve` it never starts an agent. Fetching updates remote-tracking refs and Git objects;
 this is not a fully read-only operation.
 
 `--help` lists every flag. `pnpm sync:upstream --pr` is the full local path from a
@@ -125,7 +252,9 @@ overwrite an existing candidate. Hooks are disabled for worktree creation, branc
 switching and the rebase, `rerere` is disabled, and commit signing is disabled for
 the replayed commits, which keep their original authors and take your configured
 Git identity as committer. No upstream application code is run during the
-rehearsal. Review before installing or testing upstream code.
+rehearsal, and none is run by `--resolve` either — the agent is forbidden from
+installing dependencies or running the app. Review before installing or testing
+upstream code.
 
 Stale `rerere` resolutions are a real hazard here: a resolution recorded during the
 fork's old merge-based syncs can silently revert fork changes when replayed, so the
@@ -143,11 +272,12 @@ run. It implies `--prepare`, so the worktree is kept for investigation. A second
 on the same pair of commits force-pushes the branch and reports the open pull
 request rather than failing. Needs an authenticated `gh`.
 
-**That pull request must not be merged.** Merging it would put a merge commit on
-`serspace`. It is a review and CI artifact; promote a green candidate by force-push —
-Actions → **Sync upstream** → `mode=apply`, or
-`git push --force-with-lease=serspace:<fork SHA> origin <branch>:serspace` — then close
-it. The pull request body repeats this, with the exact command filled in.
+**That pull request must not be merged** — see [Why the candidate is never
+merged](#why-the-candidate-is-never-merged). Approve it instead: approval promotes the candidate by
+force-push and closes it. A candidate published from a local run is promoted the same way, since
+the `promote` job keys off the approval and the branch name, not off which machine pushed it. By
+hand the equivalent is `git push --force-with-lease=serspace:<fork SHA> origin <branch>:serspace`,
+or `pnpm sync:upstream --promote <branch>`, which runs the same verification the job does.
 
 Guardrails, all checked before any rebase work happens:
 
@@ -185,8 +315,9 @@ without installing dependencies. In a deployment checkout, after its submodule
 pin includes this script, use `pnpm --dir cloudflare-os sync:upstream`.
 
 Exit codes: **0** = up to date or clean rebase; **1** = rebase conflicts (the
-stopped commit and conflicted file names printed); **2** = configuration/Git/usage
-error. A conflicted rehearsal aborts the rebase and removes the disposable
+stopped commit and conflicted file names printed), or a resolution rejected by the
+checks in [Resolving conflicts with an agent](#resolving-conflicts-with-an-agent);
+**2** = configuration/Git/usage error. A conflicted rehearsal aborts the rebase and removes the disposable
 worktree; resolve conflicts in your own checkout, inside the topic commit the
 rebase stops on, so the resolution becomes part of that patch. A killed process
 can leave a `sync-check-*` directory; inspect it before removing that worktree
@@ -323,13 +454,14 @@ below is outstanding.
 - **Merge commits disabled** for pull requests — squash only, so each fork feature lands as one
   commit. Rebase merging is also acceptable for a deliberately multi-commit feature.
 - **Linear history required on `serspace`**, which makes a merge commit on the branch impossible
-  rather than merely discouraged. It is compatible with the sync workflow, whose `mode=apply`
-  step force-pushes a linear rebased stack. Add it to the `Primary` ruleset alongside the
+  rather than merely discouraged — the mechanical half of [Why the candidate is never
+  merged](#why-the-candidate-is-never-merged). It is compatible with the sync workflow, whose
+  promotion force-pushes a linear rebased stack. Add it to the `Primary` ruleset alongside the
   existing deletion rule, together with the `lint` and `test` checks from `ci.yml`.
 - **Force pushes allowed on `serspace`** for the actor the sync workflow runs as, and for fork
   maintainers resolving a conflicted stack locally. The workflow always pushes with a lease, so
   a concurrent push aborts the sync instead of discarding it.
 
-A force-push to `serspace` rewrites commits everyone has. After any `mode=apply` sync, every
+A force-push to `serspace` rewrites commits everyone has. After any promotion, every
 checkout must `git fetch && git reset --hard origin/serspace`; a `git pull` there merges the old
 stack back in, which is what `pull.rebase true` above prevents.
