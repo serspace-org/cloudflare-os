@@ -1,0 +1,35 @@
+export type HomeBackground =
+  | { mode: "mesh" }
+  | { mode: "color"; color: string }
+  | { mode: "image"; image: string };
+
+export const MAX_BACKGROUND_IMAGE_BYTES = 1024 * 1024;
+export const DEFAULT_HOME_BACKGROUND: HomeBackground = { mode: "mesh" };
+const MAX_IMAGE_URL_LENGTH = Math.ceil(MAX_BACKGROUND_IMAGE_BYTES / 3) * 4 + 64;
+
+// Only local raster data is allowed: no remote tracking requests or SVG documents.
+export const parseHomeBackground = (value: unknown): HomeBackground => {
+  if (!value || typeof value !== "object") return DEFAULT_HOME_BACKGROUND;
+  if ("mode" in value && value.mode === "color" && "color" in value &&
+      typeof value.color === "string" && /^#[0-9a-f]{6}$/i.test(value.color)) {
+    return { mode: "color", color: value.color };
+  }
+  if ("mode" in value && value.mode === "image" && "image" in value &&
+      typeof value.image === "string" && value.image.length <= MAX_IMAGE_URL_LENGTH &&
+      /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(value.image)) {
+    return { mode: "image", image: value.image };
+  }
+  return DEFAULT_HOME_BACKGROUND;
+};
+
+export const homeBackgroundStorageKey = (userId: string): string =>
+  `gadgets:home-background:${userId}`;
+
+export const readHomeBackground = (userId?: string): HomeBackground => {
+  if (!userId) return DEFAULT_HOME_BACKGROUND;
+  try {
+    return parseHomeBackground(JSON.parse(localStorage.getItem(homeBackgroundStorageKey(userId)) ?? "null"));
+  } catch {
+    return DEFAULT_HOME_BACKGROUND;
+  }
+};

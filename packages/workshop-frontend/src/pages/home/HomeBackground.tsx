@@ -1,0 +1,110 @@
+import { useEffect, useRef, useState, type ChangeEvent, type ReactNode } from "react";
+import { Button } from "@cloudflare/kumo";
+import MeshBackground from "../../components/MeshBackground";
+import {
+  DEFAULT_HOME_BACKGROUND,
+  MAX_BACKGROUND_IMAGE_BYTES,
+  homeBackgroundStorageKey,
+  parseHomeBackground,
+  readHomeBackground,
+  type HomeBackground as Background,
+} from "./homeBackground";
+
+export const HomeBackground = ({ userId, children }: { userId?: string; children: ReactNode }) => {
+  const [background, setBackground] = useState(() => readHomeBackground(userId));
+  const [error, setError] = useState("");
+  const uploadVersion = useRef(0);
+  useEffect(() => () => { uploadVersion.current++; }, []);
+
+  const save = (next: Background) => {
+    setBackground(next);
+    setError("");
+    if (!userId) return;
+    try {
+      localStorage.setItem(homeBackgroundStorageKey(userId), JSON.stringify(next));
+    } catch {
+      setError("The background changed, but this browser could not save it.");
+    }
+  };
+
+  const upload = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    const version = ++uploadVersion.current;
+    if (!["image/png", "image/jpeg", "image/webp"].includes(file.type) ||
+        file.size > MAX_BACKGROUND_IMAGE_BYTES) {
+      setError("Choose a PNG, JPEG, or WebP image no larger than 1 MB.");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => {
+      if (version === uploadVersion.current) setError("The image could not be read.");
+    };
+    reader.onload = () => {
+      if (version !== uploadVersion.current) return;
+      const next = parseHomeBackground({ mode: "image", image: reader.result });
+      if (next.mode !== "image") {
+        setError("The image format is not supported.");
+        return;
+      }
+      // Decode before replacing the existing background, so corrupt files do not get saved.
+      const image = new Image();
+      image.onload = () => {
+        if (version === uploadVersion.current) save(next);
+      };
+      image.onerror = () => {
+        if (version === uploadVersion.current) setError("The image could not be opened.");
+      };
+      image.src = next.image;
+    };
+    reader.readAsDataURL(file);
+  };
+
+  return (
+    <>
+      {background.mode === "mesh" ? (
+        <div aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 -z-10 h-[460px] overflow-hidden"
+          style={{ maskImage: "linear-gradient(to bottom, black 0%, black 45%, transparent 95%)" }}>
+          <MeshBackground />
+        </div>
+      ) : (
+        <div aria-hidden="true" className="pointer-events-none absolute inset-0 -z-10 overflow-hidden"
+          style={background.mode === "color" ? { backgroundColor: background.color } : undefined}>
+          {background.mode === "image" && (
+            <img src={background.image} alt="" className="h-full w-full object-cover" />
+          )}
+        </div>
+      )}
+      <details className="absolute right-4 top-3 z-10 max-w-[calc(100%-2rem)] rounded-lg border border-kumo-line bg-kumo-base p-3 text-sm text-kumo-default shadow-sm">
+        <summary className="cursor-pointer">Customize background</summary>
+        <div className="mt-3 flex max-w-xs flex-col gap-3">
+          <p className="text-xs text-kumo-subtle">Saved for your account in this browser. Images stay on this device.</p>
+          {/* Native color and file controls retain the platform's accessible picker behavior. */}
+          <label className="flex items-center gap-2">
+            Flat color
+            <input type="color" aria-label="Background color"
+              value={background.mode === "color" ? background.color : "#edf3ef"}
+              onChange={(event) => {
+                uploadVersion.current++;
+                save({ mode: "color", color: event.target.value });
+              }} />
+          </label>
+          <label className="flex flex-col gap-1">
+            Image (PNG, JPEG, WebP; up to 1 MB)
+            <input type="file" accept="image/png,image/jpeg,image/webp" onChange={upload} />
+          </label>
+          <Button size="sm" onClick={() => { uploadVersion.current++; save(DEFAULT_HOME_BACKGROUND); }}>
+            Restore default hex grid
+          </Button>
+          <p role="status" className="text-xs text-kumo-subtle">{error}</p>
+        </div>
+      </details>
+      {/* An opaque semantic surface preserves contrast for arbitrary user images and colors. */}
+      <div className={background.mode === "mesh" ? "contents" : "w-full max-w-2xl rounded-xl bg-kumo-base p-4 sm:p-6"}>
+        {children}
+      </div>
+    </>
+  );
+};
