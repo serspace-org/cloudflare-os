@@ -7,7 +7,7 @@ export const MAX_BACKGROUND_IMAGE_BYTES = 1024 * 1024;
 export const DEFAULT_HOME_BACKGROUND: HomeBackground = { mode: "mesh" };
 const MAX_IMAGE_URL_LENGTH = Math.ceil(MAX_BACKGROUND_IMAGE_BYTES / 3) * 4 + 64;
 
-// Only local raster data is allowed: no remote tracking requests or SVG documents.
+/** Accept only local raster data and flat colors, not remote URLs or SVG documents. */
 export const parseHomeBackground = (value: unknown): HomeBackground => {
   if (!value || typeof value !== "object") return DEFAULT_HOME_BACKGROUND;
   if ("mode" in value && value.mode === "color" && "color" in value &&

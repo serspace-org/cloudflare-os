@@ -38,10 +38,10 @@ export const HomeBackground = ({ userId, children }: { userId?: string; children
       return;
     }
     const reader = new FileReader();
-    reader.onerror = () => {
+    reader.addEventListener("error", () => {
       if (version === uploadVersion.current) setError("The image could not be read.");
-    };
-    reader.onload = () => {
+    }, { once: true });
+    reader.addEventListener("load", () => {
       if (version !== uploadVersion.current) return;
       const next = parseHomeBackground({ mode: "image", image: reader.result });
       if (next.mode !== "image") {
@@ -50,14 +50,14 @@ export const HomeBackground = ({ userId, children }: { userId?: string; children
       }
       // Decode before replacing the existing background, so corrupt files do not get saved.
       const image = new Image();
-      image.onload = () => {
+      image.addEventListener("load", () => {
         if (version === uploadVersion.current) save(next);
-      };
-      image.onerror = () => {
+      }, { once: true });
+      image.addEventListener("error", () => {
         if (version === uploadVersion.current) setError("The image could not be opened.");
-      };
+      }, { once: true });
       image.src = next.image;
-    };
+    }, { once: true });
     reader.readAsDataURL(file);
   };
 

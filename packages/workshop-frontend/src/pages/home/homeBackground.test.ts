@@ -32,7 +32,7 @@ describe("home background preferences", () => {
   });
 
   it("reads only the confirmed user's preference", () => {
-    const getItem = vi.fn((key: string) => key === homeBackgroundStorageKey("alice")
+    const getItem = vi.fn<(key: string) => string | null>((key) => key === homeBackgroundStorageKey("alice")
       ? JSON.stringify({ mode: "color", color: "#112233" }) : null);
     vi.stubGlobal("localStorage", { getItem });
     expect(readHomeBackground()).toEqual(DEFAULT_HOME_BACKGROUND);
