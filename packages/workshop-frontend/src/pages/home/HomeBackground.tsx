@@ -77,9 +77,13 @@ export const HomeBackground = ({ userId, children }: { userId?: string; children
           )}
         </div>
       )}
-      <details className="absolute right-4 top-3 z-10 max-w-[calc(100%-2rem)] rounded-lg border border-kumo-line bg-kumo-base p-3 text-sm text-kumo-default shadow-sm">
-        <summary className="cursor-pointer">Customize background</summary>
-        <div className="mt-3 flex max-w-xs flex-col gap-3">
+      {/* An opaque semantic surface preserves contrast for arbitrary user images and colors. */}
+      <div className={background.mode === "mesh" ? "contents" : "w-full max-w-2xl rounded-xl bg-kumo-base p-4 sm:p-6"}>
+        {children}
+      </div>
+      <details className="relative z-10 mt-6 w-full max-w-2xl rounded-lg border border-kumo-line bg-kumo-base text-sm text-kumo-default shadow-sm sm:absolute sm:right-4 sm:top-3 sm:mt-0 sm:w-auto sm:max-w-[calc(100%-2rem)] sm:p-3">
+        <summary className="cursor-pointer px-4 py-3 sm:p-0">Customize background</summary>
+        <div className="flex min-w-0 flex-col gap-3 px-4 pb-4 sm:mt-3 sm:max-w-xs sm:p-0">
           <p className="text-xs text-kumo-subtle">Saved for your account in this browser. Images stay on this device.</p>
           {/* Native color and file controls retain the platform's accessible picker behavior. */}
           <label className="flex items-center gap-2">
@@ -93,7 +97,7 @@ export const HomeBackground = ({ userId, children }: { userId?: string; children
           </label>
           <label className="flex flex-col gap-1">
             Image (PNG, JPEG, WebP; up to 1 MB)
-            <input type="file" accept="image/png,image/jpeg,image/webp" onChange={upload} />
+            <input type="file" className="w-full min-w-0" accept="image/png,image/jpeg,image/webp" onChange={upload} />
           </label>
           <Button size="sm" onClick={() => { uploadVersion.current++; save(DEFAULT_HOME_BACKGROUND); }}>
             Restore default hex grid
@@ -101,10 +105,6 @@ export const HomeBackground = ({ userId, children }: { userId?: string; children
           <p role="status" className="text-xs text-kumo-subtle">{error}</p>
         </div>
       </details>
-      {/* An opaque semantic surface preserves contrast for arbitrary user images and colors. */}
-      <div className={background.mode === "mesh" ? "contents" : "w-full max-w-2xl rounded-xl bg-kumo-base p-4 sm:p-6"}>
-        {children}
-      </div>
     </>
   );
 };
