@@ -19,7 +19,7 @@ We are making Cloudflare OS open source so that others can copy it and customize
 
 This repository is Serspace Labs' fork of [cloudflare/cloudflare-os](https://github.com/cloudflare/cloudflare-os). The `main` branch tracks upstream, while the **`serspace` branch is the one used to build and run Serspace OS**, Serspace Labs' internal instance.
 
-`serspace` is a *patch stack*: upstream `main`, plus one squashed commit per maintained addition. Our aim is to keep taking Cloudflare's upstream work continuously and make our customizations keep working on top of it, rather than letting the fork drift into a separate product. So the branch is rebased onto upstream `main` rather than merged into, and fork pull requests are squashed rather than merged, which keeps "Cloudflare's changes" and "our changes" separable at every sync. A change to Cloudflare OS itself belongs upstream and reaches us through the next sync; only the additions below are maintained here.
+`serspace` is a *patch stack*: upstream `main`, followed by our fork commits. A maintained addition may span multiple commits. Our aim is to keep taking Cloudflare's upstream work continuously and make our customizations keep working on top of it, rather than letting the fork drift into a separate product. So the branch is rebased onto upstream `main` rather than merged into, and fork pull requests land through rebase merging, which keeps "Cloudflare's changes" and "our changes" separable at every sync. A change to Cloudflare OS itself belongs upstream and reaches us through the next sync; only the additions below are maintained here.
 
 ### What this branch adds on top of Cloudflare OS
 

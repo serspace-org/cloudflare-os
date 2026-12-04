@@ -29,10 +29,12 @@ enforces both.
 
 ## The patch-stack invariant
 
-`serspace` is always `upstream/main` plus one commit per maintained feature, replayed by rebase:
+`serspace` keeps its fork commits on top of the upstream `main` commit it last synced to.
+Each sync replays those commits onto the new upstream tip by rebase. A maintained feature
+may span multiple commits; squashing it into a single commit is not required:
 
-> Never merge upstream into the fork — always rebase the stack onto it. Never merge a pull
-> request into `serspace` — always squash it into a single commit.
+> Rebase the fork commits onto upstream so they follow upstream history without interleaving.
+> Land fork pull requests through rebase merging, without introducing merge commits.
 
 Both halves matter. A merge commit from an upstream sync interleaves fork and upstream work, and
 a merge commit from a fork pull request means the next sync has to replay a merge. Either one
@@ -82,7 +84,8 @@ git config fetch.prune true
 
 Without `pull.rebase`, a single `git pull` on `serspace` after a sync force-push creates a merge
 commit and silently breaks the invariant. `rebase.autosquash` makes `fixup!` commits fold into
-their topic commit, which is how a fix to an existing fork feature stays one commit.
+their target commit when explicitly requested with that prefix. Ordinary follow-up commits
+remain separate; fixes do not have to be squashed.
 
 ### Local rebase rehearsal
 
@@ -320,8 +323,8 @@ below is outstanding.
   that is behind upstream and whose history is merge-shaped.
 - **`main` is not a fork branch.** Either delete it or keep it as a pure mirror of
   `cloudflare/cloudflare-os` main that is never merged into anything.
-- **Merge commits disabled** for pull requests — squash only, so each fork feature lands as one
-  commit. Rebase merging is also acceptable for a deliberately multi-commit feature.
+- **Merge commits disabled; rebase merging enabled** for pull requests, so fork commits land
+  in a linear sequence. Features may span multiple commits; squashing is not required.
 - **Linear history required on `serspace`**, which makes a merge commit on the branch impossible
   rather than merely discouraged. It is compatible with the sync workflow, whose `mode=apply`
   step force-pushes a linear rebased stack. Add it to the `Primary` ruleset alongside the
