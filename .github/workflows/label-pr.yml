@@ -4,6 +4,13 @@ on:
   pull_request_target:
     types: [opened, synchronize, reopened]
 
+# Serspace fork: added, not upstream's. Labelling only the newest head of a branch is the whole
+# point of the job, and a superseded run is pure waste -- 12 of these ran on 2026-11-14 alongside
+# the CI matrices. Same reasoning as ci.yml's group; see docs/fork-automation.md.
+concurrency:
+  group: label-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 

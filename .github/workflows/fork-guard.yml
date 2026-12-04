@@ -1,0 +1,115 @@
+# Fork-only: checks the shape of the history, which is the half of the patch-stack invariant that
+# `scripts/fork-workflows.test.ts` cannot see. That test reads workflow files; this reads commits.
+#
+# It exists because the invariant has failed twice in ways nothing caught:
+#   - #36 was merged into `serspace` as a merge commit, because the `Primary` ruleset required
+#     neither a linear history nor any status check.
+#   - The 2026-11-30 sync died on `fixup! ci: isolate fork automation...`, a `fixup!` commit that
+#     had been published to `serspace` and whose target had since moved. `--autosquash` in a runner
+#     has no way to resolve that, so every sync failed until the stack was folded by hand.
+#
+# Every check is measured from the merge base with `upstream/main`, not from upstream's head: a
+# fork that is behind upstream is in a normal state, so the checks have to mean the same thing
+# whether or not Cloudflare has pushed since the last sync. See docs/fork-automation.md.
+name: Fork guard
+
+on:
+  push:
+    branches: [serspace]
+  pull_request:
+  workflow_dispatch:
+
+# Only the newest head of a branch tells us anything, as ci.yml's group explains.
+concurrency:
+  group: fork-guard-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  history:
+    name: Patch stack shape
+    if: github.repository == 'serspace-org/cloudflare-os'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The real head, not the pull request's ephemeral merge commit: `refs/pull/N/merge` is itself
+      # a merge commit, so checking it out would fail the merge check below on every pull request.
+      # `fetch-depth: 0` because every check walks back to the upstream merge base.
+      - name: Check out the head commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # No `--depth`: fetching shallow into the full checkout above writes a `.git/shallow`
+      # boundary that truncates the parents Git needs to compute ancestry, and
+      # `merge-base --is-ancestor` then reports false for a commit that plainly is an ancestor.
+      # The fetch is cheap regardless -- `serspace` descends from upstream/main, so the objects
+      # are already in the store and this only moves the ref.
+      - name: Fetch upstream
+        run: |
+          git remote add upstream https://github.com/cloudflare/cloudflare-os.git
+          git fetch --no-tags upstream main
+          # The point the stack sits on, which is where every check below starts. The merge base
+          # rather than `upstream/main` itself, so the checks mean the same thing whether or not
+          # upstream has moved on since the last sync.
+          echo "BASE=$(git merge-base upstream/main HEAD)" >> "$GITHUB_ENV"
+
+      # A merge commit from an upstream sync interleaves fork and Cloudflare work; a merge commit
+      # from a fork pull request means the next sync has to replay a merge. Either one ends the
+      # ability to separate "our changes" from "Cloudflare's".
+      - name: Require a linear stack
+        run: |
+          merges="$(git rev-list --merges "$BASE"..HEAD)"
+          if [ -n "$merges" ]; then
+            {
+              echo "## Merge commits in the stack"
+              echo
+              echo 'The stack must be `upstream/main` plus one commit per feature, replayed by'
+              echo 'rebase. Rebase onto upstream instead of merging it, and squash pull requests'
+              echo 'into one commit rather than merging them (docs/fork-automation.md).'
+              echo
+              git log --no-walk --format='- `%h` %s' $merges
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      # Deliberately NOT asserted: that `upstream/main` is an ancestor of HEAD. That holds only in
+      # the moments after a sync -- Cloudflare pushes constantly, and a fork that is behind
+      # upstream is in a normal state, not a broken one. Asserting it made this guard fail on its
+      # own first pull request, with upstream one commit ahead. Drift is reported, not enforced;
+      # `sync-upstream.yml` is what closes it, and it establishes the ancestry by construction.
+      - name: Report drift from upstream
+        run: |
+          behind="$(git rev-list --count HEAD..upstream/main)"
+          {
+            echo "Stack base: \`$(git rev-parse --short "$BASE")\`"
+            echo "Fork commits: $(git rev-list --count "$BASE"..HEAD)"
+            echo "Behind upstream/main (\`$(git rev-parse --short upstream/main)\`): $behind commits"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Only on `serspace`. A `fixup!` on a pull request branch is ordinary work in progress -- the
+      # squash merge folds it. On `serspace` it is a live hazard: the sync workflow's
+      # `rebase -i --autosquash` will try to fold it, and if its target has moved since, the rebase
+      # conflicts inside a runner that cannot resolve it, blocking every later sync.
+      - name: Reject published fixup! and squash! commits
+        if: github.event_name != 'pull_request'
+        run: |
+          pending="$(git log --format='%h %s' "$BASE"..HEAD | grep -E '^[0-9a-f]+ (fixup|squash)!' || true)"
+          if [ -n "$pending" ]; then
+            {
+              echo "## Unfolded fixup!/squash! commits on \`serspace\`"
+              echo
+              echo 'These must be folded before they are published, or the next sync'"'"'s'
+              echo '`rebase -i --autosquash` can conflict with no way to resolve it in CI:'
+              echo
+              echo "$pending" | sed 's/^/- `/; s/$/`/'
+              echo
+              echo 'Fold locally with `git rebase -i --autosquash upstream/main`, then'
+              echo '`git push --force-with-lease origin serspace`.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi

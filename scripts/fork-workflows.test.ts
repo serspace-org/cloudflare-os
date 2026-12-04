@@ -20,14 +20,16 @@ const UPSTREAM_ONLY = [
   "bonk-pr.yml", "bonk.yml", "contribution-policy.yml",
   "preview.yml", "workshop-evals-pr.yml", "workshop-evals.yml",
 ];
-const FORK_ONLY = ["sync-upstream.yml"];
+const FORK_ONLY = ["fork-guard.yml", "sync-upstream.yml"];
 
 // A workflow is "fork-reachable" when it declares any trigger beyond `workflow_dispatch`, i.e.
 // something other than a person pressing Run workflow can start it. Allowed only where the fork
-// wants the run: its own CI, its own labels, and the wider Google Docs tests -- the same suite as
-// ci.yml's Google leg over more seeds, with no cron, no secrets and a path scope.
-// sync-upstream.yml is dispatch-only by design.
-const TRIGGERS_WANTED_ON_FORK = ["ci.yml", "google-wider-tests.yml", "label-pr.yml"];
+// wants the run: its own CI, its own labels, its own history guard, and the wider Google Docs
+// tests -- the same suite as ci.yml's Google leg over more seeds, with no cron, no secrets and a
+// path scope. sync-upstream.yml is dispatch-only by design.
+const TRIGGERS_WANTED_ON_FORK = [
+  "ci.yml", "fork-guard.yml", "google-wider-tests.yml", "label-pr.yml",
+];
 
 // workshop-evals-pr.yml keeps upstream's `on:` verbatim: its two duplicated `paths:` lists are
 // long and move whenever upstream adds an eval-relevant source path, and rewriting them here
@@ -37,6 +39,7 @@ const TRIGGERS_REVIEWED_EXCEPTION = ["workshop-evals-pr.yml"];
 
 interface Workflow {
   on: Record<string, unknown> & { push?: { branches?: string[] }; pull_request?: unknown };
+  concurrency?: { group?: string; "cancel-in-progress"?: unknown };
   jobs: Record<string, { if?: string }>;
 }
 
@@ -119,6 +122,41 @@ describe("Serspace fork workflow policy", () => {
       reachable.toSorted(),
       [...TRIGGERS_WANTED_ON_FORK, ...TRIGGERS_REVIEWED_EXCEPTION].toSorted(),
     );
+  });
+
+  // Every run the fork pays for has to be one somebody is waiting on. A fork-reachable workflow
+  // with no concurrency group leaves superseded runs going to their timeout, which is how ci.yml
+  // reached 18 runs (~450 job-minutes) on 2026-11-14 -- the compute GitHub disabled this fork
+  // over, and a far larger source of it than the crons the narrowing above removed.
+  it("gives every fork-reachable workflow a concurrency group", () => {
+    for (const name of [...TRIGGERS_WANTED_ON_FORK, ...TRIGGERS_REVIEWED_EXCEPTION]) {
+      const group = readWorkflow(name).concurrency?.group;
+      assert.ok(
+        group,
+        `${name} can start a run on the fork with no concurrency group, so superseded runs are ` +
+          `never cancelled (docs/fork-automation.md)`,
+      );
+      // A constant group would serialize unrelated branches into one queue instead of cancelling
+      // per branch, so the group has to name the ref or the pull request.
+      assert.match(group, /\$\{\{/, `${name}'s concurrency group must vary by ref or pull request`);
+    }
+  });
+
+  // `pull_request_target` and the comment triggers run with the base revision's token and write
+  // scopes while the event describes a contributor's branch. Upstream's copies that do this are
+  // dispatch-only here; the ones the fork keeps must never check out the code the event names,
+  // because that is the step that turns a privileged trigger into arbitrary code execution.
+  it("never checks out untrusted code in a privileged fork-reachable workflow", () => {
+    const PRIVILEGED = ["pull_request_target", "issue_comment", "pull_request_review_comment"];
+    for (const name of [...TRIGGERS_WANTED_ON_FORK, ...TRIGGERS_REVIEWED_EXCEPTION]) {
+      const triggers = Object.keys(readWorkflow(name).on);
+      if (!triggers.some((trigger) => PRIVILEGED.includes(trigger))) continue;
+      const source = readFileSync(`.github/workflows/${name}`, "utf8");
+      assert.doesNotMatch(
+        source, /uses:\s*actions\/checkout/,
+        `${name} runs privileged and checks out code; keep it metadata-only or drop the trigger`,
+      );
+    }
   });
 
   it("keeps quality CI enabled for Serspace pushes and pull requests", () => {

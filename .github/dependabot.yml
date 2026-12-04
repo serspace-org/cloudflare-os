@@ -13,6 +13,18 @@
 # Grouping by `dependency-type` is deliberately not used: Dependabot reports every
 # pnpm catalog entry as a production dependency (dependabot-core#14824), which would drag the
 # whole toolchain into the production pull request. The groups match on name patterns only.
+# Serspace fork: version updates are OFF, via `open-pull-requests-limit: 0` on every ecosystem
+# below. The fork takes dependency bumps from upstream through the rebase, so Dependabot here
+# would only ever open pull requests duplicating work Cloudflare has already done -- and each one
+# costs a full CI matrix (~25 job-minutes). Ten of them on the 1st and the 15th is ~250
+# job-minutes per wave, which is the pattern that got Actions disabled on this fork.
+#
+# This is the file-level switch, and that is deliberate: the repository's Dependabot setting is
+# repository state and does not survive a re-fork, exactly as the Actions per-workflow states do
+# not. Everything else in this file is upstream's and is left intact, so re-enabling means
+# restoring the limits rather than reconstructing the groups. `0` disables version updates only;
+# Dependabot security updates are a separate setting and are unaffected. See
+# docs/fork-automation.md.
 version: 2
 
 updates:
@@ -27,7 +39,7 @@ updates:
       interval: "cron"
       cronjob: "0 9 1,15 * *" # the 1st and 15th, i.e. roughly every other week
       timezone: "Etc/UTC" # must be its own key; a cron string may not carry a zone
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 0 # Serspace fork: upstream has 10
     versioning-strategy: "increase"
     # Keep this above `minimumReleaseAge` in pnpm-workspace.yaml (1440 minutes). pnpm refuses to
     # resolve a version younger than that gate, and Dependabot's update then fails outright with
@@ -158,6 +170,7 @@ updates:
   # "/" covers .github/workflows. SHA pins and their trailing `# v4` comments are both updated.
   - package-ecosystem: "github-actions"
     directory: "/"
+    open-pull-requests-limit: 0 # Serspace fork: upstream leaves this at the default
     schedule:
       interval: "cron"
       cronjob: "0 9 1,15 * *"

@@ -9,6 +9,19 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Serspace fork: added, not upstream's. Without a group, every push to a pull request branch starts
+# a fresh 7-job matrix and leaves the superseded one running to its 20-minute cap. On 2026-11-14
+# that produced 18 CI runs (~450 job-minutes) in a day, two days before GitHub disabled Actions on
+# this fork "to reduce the amount of compute that is wasted" -- a far larger source of it than the
+# inherited crons. Upstream can carry that cost; a fork cannot. See docs/fork-automation.md.
+#
+# Pull request runs cancel, so only the newest head of a branch is measured. Pushes to `serspace`
+# and the `sync/cloudflare-*` branches never cancel: each is a definitive result for a commit that
+# is already published, and the sync workflow dispatches CI on a branch it expects to finish.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
