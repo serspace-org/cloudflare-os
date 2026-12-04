@@ -1,6 +1,6 @@
 # PR #45 browser captures
 
-Captured from PR source commit `118b6d426e8a11e8986d5612222710914a9508a9` using the real local app, a disposable local account, and Playwright Chromium 159. Desktop viewport: 1440 × 1000; mobile viewport: 390 × 844; device scale factor: 1. No AI model or external account was configured. The image background is a locally generated PNG test fixture uploaded through the actual file picker.
+Captured from PR source commit `a16b90101bfbbc7c8c2dec49ad02b28696a2981e` using the real local app, a disposable local account, and Playwright Chromium 159. Desktop viewport: 1440 × 1000; mobile viewport: 390 × 844; device scale factor: 1. No AI model or external account was configured. The image background is a locally generated PNG test fixture uploaded through the actual file picker.
 
 ## Local build workaround
 
@@ -11,8 +11,8 @@ The unchanged PR failed to build on this macOS filesystem: the extensionless imp
 - Confirmed color preference persists after reload.
 - Confirmed a valid local PNG loads, reset restores the mesh, and an image larger than 1 MiB produces the validation message.
 - Dark mode uses the app's system-theme behavior.
-- Confirmed mobile overlap: the closed control spans y=68–114 while the heading spans y=96–133.5. The expanded control also covers the heading and upper composer. Captures intentionally preserve this issue.
-- These are visual/manual checks, not a replacement for the automated suite. No application source fixes are included.
+- Mobile controls now follow the home content in normal flow, with a full-width 46px closed touch target. Opening the panel grows the page. Browser checks confirmed no heading overlap or panel overflow at 320px, 390px, and 639px widths. Desktop retains its top-right placement.
+- Validation: five focused tests passed (background preferences and home prompt flow), and `pnpm lint` passed, including workspace builds. Local checks used the filename workaround above. Screenshots include the mobile layout fix; the filename collision remains a separate issue.
 
 ## Gallery
 
