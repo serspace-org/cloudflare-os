@@ -26,6 +26,10 @@ vi.mock("@tanstack/react-router", async (importOriginal) => ({
 }));
 
 vi.mock("@cloudflare/kumo", () => ({
+  Switch: ({ label, checked, onCheckedChange }: {
+    label: string; checked: boolean; onCheckedChange: (checked: boolean) => void;
+  }) => <button type="button" role="switch" aria-checked={checked}
+    onClick={() => onCheckedChange(!checked)}>{label}</button>,
   Button: ({ children, onClick }: {
     children?: ReactNode;
     onClick?: MouseEventHandler<HTMLButtonElement>;

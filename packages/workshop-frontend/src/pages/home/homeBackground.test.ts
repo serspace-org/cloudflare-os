@@ -5,7 +5,8 @@ import {
   homeBackgroundStorageKey,
   parseHomeBackground,
   readHomeBackground,
-} from "./homeBackground";
+  showsHomeContentPanel,
+} from "./homeBackgroundPreference";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -16,6 +17,24 @@ describe("home background preferences", () => {
     for (const type of ["png", "jpeg", "webp"]) {
       const value = { mode: "image", image: `data:image/${type};base64,AAAA` };
       expect(parseHomeBackground(value)).toEqual(value);
+    }
+  });
+
+  it("preserves explicit panel choices and migrates legacy defaults", () => {
+    const backgrounds = [
+      { mode: "mesh" },
+      { mode: "color", color: "#112233" },
+      { mode: "image", image: "data:image/png;base64,AAAA" },
+    ];
+    for (const background of backgrounds) {
+      expect(showsHomeContentPanel(parseHomeBackground(background)))
+        .toBe(background.mode !== "mesh");
+      for (const showPanel of [true, false]) {
+        const parsed = parseHomeBackground({ ...background, showPanel });
+        expect(parsed).toEqual({ ...background, showPanel });
+        expect(showsHomeContentPanel(parsed)).toBe(showPanel);
+      }
+      expect(parseHomeBackground({ ...background, showPanel: "false" })).toEqual(background);
     }
   });
 

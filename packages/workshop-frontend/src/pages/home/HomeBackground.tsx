@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent, type ReactNode } from "react";
-import { Button } from "@cloudflare/kumo";
+import { Button, Switch } from "@cloudflare/kumo";
 import MeshBackground from "../../components/MeshBackground";
 import {
   DEFAULT_HOME_BACKGROUND,
@@ -7,8 +7,9 @@ import {
   homeBackgroundStorageKey,
   parseHomeBackground,
   readHomeBackground,
+  showsHomeContentPanel,
   type HomeBackground as Background,
-} from "./homeBackground";
+} from "./homeBackgroundPreference";
 
 export const HomeBackground = ({ userId, children }: { userId?: string; children: ReactNode }) => {
   const [background, setBackground] = useState(() => readHomeBackground(userId));
@@ -43,7 +44,7 @@ export const HomeBackground = ({ userId, children }: { userId?: string; children
     }, { once: true });
     reader.addEventListener("load", () => {
       if (version !== uploadVersion.current) return;
-      const next = parseHomeBackground({ mode: "image", image: reader.result });
+      const next = parseHomeBackground({ mode: "image", image: reader.result, showPanel: background.showPanel });
       if (next.mode !== "image") {
         setError("The image format is not supported.");
         return;
@@ -65,8 +66,7 @@ export const HomeBackground = ({ userId, children }: { userId?: string; children
     <>
       {background.mode === "mesh" ? (
         <div aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 -z-10 h-[460px] overflow-hidden"
-          style={{ maskImage: "linear-gradient(to bottom, black 0%, black 45%, transparent 95%)" }}>
+          className="pointer-events-none absolute inset-0 -z-10 overflow-hidden bg-kumo-base">
           <MeshBackground />
         </div>
       ) : (
@@ -77,14 +77,20 @@ export const HomeBackground = ({ userId, children }: { userId?: string; children
           )}
         </div>
       )}
-      {/* An opaque semantic surface preserves contrast for arbitrary user images and colors. */}
-      <div className={background.mode === "mesh" ? "contents" : "w-full max-w-2xl rounded-xl bg-kumo-base p-4 sm:p-6"}>
+      {/* Keep the composer mounted when switching the surrounding surface. */}
+      <div className={showsHomeContentPanel(background) ? "w-full max-w-2xl rounded-xl bg-kumo-base p-4 sm:p-6" : "contents"}>
         {children}
       </div>
       <details className="relative z-10 mt-6 w-full max-w-2xl rounded-lg border border-kumo-line bg-kumo-base text-sm text-kumo-default shadow-sm sm:absolute sm:right-4 sm:top-3 sm:mt-0 sm:w-auto sm:max-w-[calc(100%-2rem)] sm:p-3">
         <summary className="cursor-pointer px-4 py-3 sm:p-0">Customize background</summary>
         <div className="flex min-w-0 flex-col gap-3 px-4 pb-4 sm:mt-3 sm:max-w-xs sm:p-0">
           <p className="text-xs text-kumo-subtle">Saved for your account in this browser. Images stay on this device.</p>
+          <Switch label="Show content panel" checked={showsHomeContentPanel(background)}
+            onCheckedChange={(showPanel) => {
+              uploadVersion.current++;
+              save({ ...background, showPanel });
+            }} />
+          <p className="text-xs text-kumo-subtle">Turn on a solid surface behind the content for busy backgrounds.</p>
           {/* Native color and file controls retain the platform's accessible picker behavior. */}
           <label className="flex items-center gap-2">
             Flat color
@@ -92,7 +98,7 @@ export const HomeBackground = ({ userId, children }: { userId?: string; children
               value={background.mode === "color" ? background.color : "#edf3ef"}
               onChange={(event) => {
                 uploadVersion.current++;
-                save({ mode: "color", color: event.target.value });
+                save({ mode: "color", color: event.target.value, showPanel: background.showPanel });
               }} />
           </label>
           <label className="flex flex-col gap-1">
