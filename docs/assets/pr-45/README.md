@@ -1,58 +1,37 @@
-# PR #45 browser captures
+# Home background layouts — PR #45
 
-Captured from PR source commit `a16b90101bfbbc7c8c2dec49ad02b28696a2981e` using the real local app, a disposable local account, and Playwright Chromium 159. Desktop viewport: 1440 × 1000; mobile viewport: 390 × 844; device scale factor: 1. No AI model or external account was configured. The image background is a locally generated PNG test fixture uploaded through the actual file picker.
+Real browser captures from `95603b537f0ff1f908d424781e855dc994134f28` using the local application and a disposable account, without an AI model or external service connections. Chromium 159, device scale factor 1; desktop 1440 × 1000 and mobile 390 × 844. The image is a local PNG fixture uploaded through the background picker.
 
-## Local build workaround
+The hex texture covers the full home background. **Show content panel** independently controls the solid surface around the heading, composer, and suggestions; the composer always retains its own input surface. Mesh defaults to integrated, while colors/images default to a panel. Explicit choices persist in this browser and carry across color/image selection. Restore default resets to integrated mesh.
 
-The unchanged PR failed to build on this macOS filesystem: the extensionless import of `HomeBackground` resolved to `homeBackground.ts` instead of `HomeBackground.tsx`. For capture only, the helper was renamed to `homeBackgroundPreference.ts`, with its two imports updated. No rendering or behavior was changed. That temporary workaround is not included in this screenshot commit.
+The mobile control remains below the content and expands in page flow. The helper filename collision is fixed in source; these captures require no local workaround.
 
-## Observations
+Validation: six focused tests passed, `pnpm lint` passed (including workspace builds), and the final frontend build passed. Browser checks exercised all six combinations, defaults, reload persistence, preservation of an explicit override across a background change, and mobile panel bounds. Earlier images in this directory document prior revisions; the `layouts/` gallery below is current.
 
-- Confirmed color preference persists after reload.
-- Confirmed a valid local PNG loads, reset restores the mesh, and an image larger than 1 MiB produces the validation message.
-- Dark mode uses the app's system-theme behavior.
-- Mobile controls now follow the home content in normal flow, with a full-width 46px closed touch target. Opening the panel grows the page. Browser checks confirmed no heading overlap or panel overflow at 320px, 390px, and 639px widths. Desktop retains its top-right placement.
-- Validation: five focused tests passed (background preferences and home prompt flow), and `pnpm lint` passed, including workspace builds. Local checks used the filename workaround above. Screenshots include the mobile layout fix; the filename collision remains a separate issue.
+## Desktop
 
-## Gallery
+| Background | Integrated | Panel |
+| --- | --- | --- |
+| Mesh | ![mesh integrated](layouts/desktop-mesh-integrated.png) | ![mesh panel](layouts/desktop-mesh-panel.png) |
+| Color | ![color integrated](layouts/desktop-color-integrated.png) | ![color panel](layouts/desktop-color-panel.png) |
+| Image | ![image integrated](layouts/desktop-image-integrated.png) | ![image panel](layouts/desktop-image-panel.png) |
 
-### Default hex mesh
+## Mobile
 
-![Default hex mesh](01-desktop-mesh.png)
+| Background | Integrated | Panel |
+| --- | --- | --- |
+| Mesh | ![mesh integrated](layouts/mobile-mesh-integrated.png) | ![mesh panel](layouts/mobile-mesh-panel.png) |
+| Color | ![color integrated](layouts/mobile-color-integrated.png) | ![color panel](layouts/mobile-color-panel.png) |
+| Image | ![image integrated](layouts/mobile-image-integrated.png) | ![image panel](layouts/mobile-image-panel.png) |
 
-### Expanded background controls
+## Dark mesh
 
-![Expanded background controls](02-desktop-controls.png)
+| Integrated | Panel |
+| --- | --- |
+| ![Dark integrated](layouts/desktop-mesh-integrated-dark.png) | ![Dark panel](layouts/desktop-mesh-panel-dark.png) |
 
-### Flat color (#dce9e1)
+## Controls
 
-![Flat color (#dce9e1)](03-desktop-color.png)
-
-### Local PNG background
-
-![Local PNG background](04-desktop-image.png)
-
-### Local PNG background in dark mode
-
-![Local PNG background in dark mode](05-desktop-image-dark.png)
-
-### Mobile image background
-
-![Mobile image background](06-mobile-image.png)
-
-### Mobile expanded controls
-
-![Mobile expanded controls](07-mobile-controls.png)
-
-### Mobile default mesh after reset
-
-![Mobile default mesh after reset](08-mobile-mesh.png)
-
-### Oversized image rejection
-
-![Oversized image rejection](09-invalid-image.png)
-
-### Background controls detail
-
-![Background controls detail](10-controls-detail.png)
-
+| Desktop | Mobile |
+| --- | --- |
+| ![Desktop controls](layouts/desktop-controls.png) | ![Mobile controls](layouts/mobile-controls.png) |
