@@ -7,9 +7,13 @@
 //   --use-workers-ai-binding   Include the Workers AI binding in workshop-backend and in the
 //                               gatekeepers that declare one (requires Cloudflare login).
 //   --port PORT                 Listen on PORT instead of 8787. Overrides VITE_BACKEND_HOST.
+//   --prepare-only              Generate configs and build workers sequentially, then exit.
+//   --prebuilt                  Use prepared worker files without builds or UI watchers.
 //
 // Env:
 //   VITE_BACKEND_HOST=localhost:9000  Also pass --port 9000 to wrangler dev.
+//   CFOS_DEV_IP=0.0.0.0             Listen on all container interfaces (default: localhost).
+//   CFOS_DEV_PERSIST_TO=/data       Store local binding data in a mounted volume.
 
 import {
   existsSync, readFileSync, writeFileSync, readdirSync, statSync,
@@ -17,7 +21,7 @@ import {
 import { spawn, type ChildProcess } from "node:child_process";
 import { connect } from "node:net";
 import { constants } from "node:os";
-import { join, dirname } from "node:path";
+import { join, dirname, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "jsonc-parser";
 import { resolveBinEntry } from "./bin-entry.ts";
@@ -67,6 +71,9 @@ function loadDevVars(): void {
 loadDevVars();
 
 const useWorkersAi = process.argv.includes("--use-workers-ai-binding");
+const prepareOnly = process.argv.includes("--prepare-only");
+const prebuilt = process.argv.includes("--prebuilt");
+if (prepareOnly && prebuilt) throw new Error("--prepare-only and --prebuilt cannot be combined.");
 
 // In `run-local` mode the backend serves the pre-built frontend bundle as static assets (there is no
 // Vite dev server). In normal dev mode we leave assets unconfigured so the frontend is served by
@@ -299,9 +306,10 @@ async function stopPreflightBuilds(): Promise<void> {
 // can overlap.
 function runBuild(
   label: string, command: string, args: string[], cwd: string, env?: NodeJS.ProcessEnv,
+  shell = false,
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    const child = spawn(command, args, { stdio: "inherit", cwd, env });
+    const child = spawn(command, args, { stdio: "inherit", cwd, env, shell });
     preflightBuilds.add(child);
     child.on("error", error => {
       preflightBuilds.delete(child);
@@ -344,32 +352,35 @@ const VP_PREFLIGHT_BUILDS = [
   { label: "gatekeeper app UIs", args: ["exec", "vp", "run", "-r", "--cache", "build:app:dev"] },
 ];
 const vpEnv = vpRunEnv({ concurrentRuns: VP_PREFLIGHT_BUILDS.length });
-try {
-  await Promise.all([
-    runBuild(
-      "bundled blueprints",
-      process.execPath,
-      [join(WORKSHOP_BACKEND_DIR, "scripts", "build-bundled-blueprints.ts")],
-      WORKSHOP_BACKEND_DIR,
-    ),
-    ...VP_PREFLIGHT_BUILDS.map(({ label, args }) =>
-        runBuild(label, ...pnpmCommand(args), ROOT, vpEnv)),
-  ]);
-} catch (err) {
-  // The SIGTERM handler killing the builds also lands here, as the rejection of whichever build
-  // died first. The handler owns teardown and the exit code (143), so park and let it exit.
-  if (stoppingPreflightBuilds) await new Promise(() => {});
-  console.error((err as Error).message);
-  // The siblings of the build that failed are still running. Left alone they would outlive this
-  // process, writing their outputs after startup has reported failure and colliding with an
-  // immediate re-run.
-  await stopPreflightBuilds();
-  process.exit(1);
+if (!prebuilt) {
+  try {
+    await Promise.all([
+      runBuild(
+        "bundled blueprints",
+        process.execPath,
+        [join(WORKSHOP_BACKEND_DIR, "scripts", "build-bundled-blueprints.ts")],
+        WORKSHOP_BACKEND_DIR,
+      ),
+      ...VP_PREFLIGHT_BUILDS.map(({ label, args }) =>
+          runBuild(label, ...pnpmCommand(args), ROOT, vpEnv)),
+    ]);
+  } catch (err) {
+    // The SIGTERM handler killing the builds also lands here, as the rejection of whichever build
+    // died first. The handler owns teardown and the exit code (143), so park and let it exit.
+    if (stoppingPreflightBuilds) await new Promise(() => {});
+    console.error((err as Error).message);
+    // The siblings of the build that failed are still running. Left alone they would outlive this
+    // process, writing their outputs after startup has reported failure and colliding with an
+    // immediate re-run.
+    await stopPreflightBuilds();
+    process.exit(1);
+  }
 }
 
 // Watchers start only after those builds finish. Both watch modes run a full build before they
 // begin watching, so starting one earlier would put two processes on the same src/generated files.
 for (const gk of gatekeepers) {
+  if (prepareOnly || prebuilt) continue;
   // Configurator UI (compiled by build-gatekeeper-configurator.ts). The pre-flight already ran this
   // same build, so each watcher's own initial build is a no-op write -- and it is what keeps the
   // watcher self-contained: it reads the sources itself, immediately before it starts watching them,
@@ -451,7 +462,8 @@ function withoutPnpmIndirection(pkgDir: string, command: string, depth = 0): str
 // Dev build settings for a worker: an explicit cwd (this script starts a multi-config Wrangler from
 // the repo root, so the committed relative paths would otherwise resolve against the wrong
 // directory) and the de-indirected command.
-function devBuildConfig(build: WranglerBuild | undefined, pkgDir: string): WranglerBuild {
+function devBuildConfig(build: WranglerBuild | undefined, pkgDir: string): WranglerBuild | undefined {
+  if (prebuilt) return undefined;
   const dev = { ...build, cwd: pkgDir };
   if (typeof dev.command !== "string") return dev;
 
@@ -687,7 +699,21 @@ const configs = [
   join(PDF_RENDERER_DIR, "wrangler.dev.jsonc"),
 ];
 
+// Image builds prepare the exact custom-build commands Wrangler would run, one at a time to
+// avoid launching a compiler per worker concurrently in a memory-constrained Docker VM.
+if (prepareOnly) {
+  for (const path of configs) {
+    const config = parse(readFileSync(resolvePath(ROOT, path), "utf8"));
+    if (config.build?.command) {
+      await runBuild(config.name, config.build.command, [], config.build.cwd ?? ROOT, undefined, true);
+    }
+  }
+  process.exit(0);
+}
+
 const args = configs.flatMap(c => ["-c", c]);
+if (process.env.CFOS_DEV_IP) args.push("--ip", process.env.CFOS_DEV_IP);
+if (process.env.CFOS_DEV_PERSIST_TO) args.push("--persist-to", process.env.CFOS_DEV_PERSIST_TO);
 if (wranglerPort) {
   args.push("--port", wranglerPort);
 } else {
