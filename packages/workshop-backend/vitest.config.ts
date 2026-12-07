@@ -117,6 +117,10 @@ export default defineConfig({
   ],
   test: {
     include: ['__tests__/*.test.ts'],
+    // These tests cross real Durable Object RPC/storage boundaries, and stalled-recipient
+    // tests deliberately wait for the two-second handoff deadline. Allow runner contention
+    // and object startup beyond Vitest's five-second default without changing those deadlines.
+    testTimeout: 15_000,
     // Vitest 5 enables this by default, and every run after the first breaks under the Workers
     // pool: cached `.txt` modules come back with root-relative ids that `textModules` cannot
     // read, and the pool's WebSocket rejects the larger cached modules (1009, "Message is too
