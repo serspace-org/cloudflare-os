@@ -14,8 +14,9 @@ project owns the code it touches:
   here, as a pull request against the `serspace` branch. The
   [README](README.md#about-this-fork-the-serspace-branch) lists them.
 
-Fork pull requests are squashed into a single commit, never merged, because `serspace` is a
-patch stack replayed onto upstream `main` by rebase. See
+Fork pull requests land through rebase merging, preserving their individual commits without
+creating merge commits. Squashing into a single commit is not required: `serspace` is a patch
+stack whose fork commits are replayed on top of upstream `main` by rebase. See
 [`docs/fork-automation.md`](docs/fork-automation.md) for the invariant and the settings behind
 it. A maintainer reviews every pull request; passing CI is not acceptance.
 
