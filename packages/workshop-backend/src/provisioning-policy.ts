@@ -16,12 +16,19 @@ import type { AdminConfig } from "./storage-schema/admin-settings-storage.js";
 
 export const DEFAULT_AMBIENT_GATEKEEPER_MODE: AmbientGatekeeperMode = "optional";
 
+/** Agent Runtime is the deployment's shell and test runner, so expose its approval-gated tools in
+ * every chat by default. Other ambient capabilities remain opt-in. */
+export function defaultAmbientGatekeeperMode(vendorId: string): AmbientGatekeeperMode {
+  return vendorId.toLowerCase() === "agentshell" ? "enabled" : DEFAULT_AMBIENT_GATEKEEPER_MODE;
+}
+
 /**
- * The configured mode for an ambient vendor, defaulting to "optional" when the admin hasn't set one.
+ * The configured mode for an ambient vendor, defaulting to its vendor-specific deployment policy
+ * when the admin hasn't set one.
  * Tolerates a config persisted before this field existed (ambientGatekeeperModes may be undefined).
  */
 export function ambientGatekeeperMode(config: AdminConfig, vendorId: string): AmbientGatekeeperMode {
-  return config.ambientGatekeeperModes?.[vendorId.toLowerCase()] ?? DEFAULT_AMBIENT_GATEKEEPER_MODE;
+  return config.ambientGatekeeperModes?.[vendorId.toLowerCase()] ?? defaultAmbientGatekeeperMode(vendorId);
 }
 
 /**
