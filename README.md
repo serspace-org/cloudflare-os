@@ -43,6 +43,8 @@ Then visit: http://localhost:8787
 
 This runs the whole stack locally on wrangler and workerd. This is not meant for production use, but is a quick way to see what the product does.
 
+For this fork's experimental local container setup, see [Local Docker deployment](docs/local-docker.md).
+
 Alternatively, you can [deploy to your Cloudflare account](https://os.cloudflare.app/deploy).
 
 (More options at the end of this readme.)
