@@ -136,6 +136,9 @@ const EXPECTED: Record<string, ExpectedArea> = {
     external: [
       "CF_ACCESS_AUD", "CF_ACCESS_ISS", "CF_AI_GATEWAY", "CF_AI_GATEWAY_ACCOUNT_ID",
       "CF_AI_GATEWAY_API_TOKEN", "CF_AI_GATEWAY_PROVIDERS", "CF_AI_GATEWAY_USE_BINDING",
+      // The local Docker launcher's container overrides, read by `run-dev-server.ts` only when
+      // it is started by `compose.yaml` (see docs/local-docker.md).
+      "CFOS_DEV_IP", "CFOS_DEV_PERSIST_TO",
       "CI_COMMIT_SHA", "CI_PIPELINE_IID", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN",
       "CLOUDFLARE_OS_DEPLOYMENT", "GITHUB_REPOSITORY", "GITHUB_TOKEN", "PREVIEW_ADMIN_CONFIG_SEED", "PREVIEW_ADMINS",
       "PREVIEW_FLAGSHIP_APP_ID",
