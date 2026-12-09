@@ -557,7 +557,10 @@ describe("decision handoff using the existing execution row", () => {
     await reset(s.stub);
     await s.visit(async impl => {
       await impl.waitForAllAgentsToComplete();
-      const [steer, answer] = [...impl.storage.chats.list()].slice(-2);
+      // The turn's trailing preprocess-log rows are display-only; the model-relevant tail
+      // is what the resume answered with.
+      const [steer, answer] = [...impl.storage.chats.list()]
+          .filter(m => m.type !== "preprocessLog").slice(-2);
       expect(steer).toEqual(expect.objectContaining({type: "message", author: USER, message: "Make it dark."}));
       expect(steer).not.toHaveProperty("steered");
       expect(answer).toEqual(expect.objectContaining({type: "message", message: "Done."}));
@@ -579,7 +582,9 @@ describe("decision handoff using the existing execution row", () => {
       await impl.waitForAllAgentsToComplete();
       const log = [...impl.storage.chats.list()];
       expect(log.filter(m => m.type === "agentNudge")).toEqual([]);
-      expect(log.at(-1)).toEqual(expect.objectContaining({type: "message", message: "Done."}));
+      // The turn's trailing preprocess-log rows are display-only.
+      expect(log.filter(m => m.type !== "preprocessLog").at(-1))
+          .toEqual(expect.objectContaining({type: "message", message: "Done."}));
     });
     expect(requests()).toBe(1);
   });

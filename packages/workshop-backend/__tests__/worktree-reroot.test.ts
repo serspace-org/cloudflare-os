@@ -311,7 +311,9 @@ describe("re-rooting a worktree's chat pin in an agent step", () => {
 
     await withImpl(async impl => {
       expect(pins(impl)).toEqual([{ gadgetId: id, baseCommit: base, mergedCommit: base }]);
-      expect(chatMessages(impl).at(-1)).toMatchObject({ type: "message", message: "Go." });
+      // The turn's trailing preprocess-log rows are display-only.
+      expect(chatMessages(impl).filter(msg => msg.type !== "preprocessLog").at(-1))
+          .toMatchObject({ type: "message", message: "Go." });
       expect(await chatFiles(impl, id)).toEqual({ "b.txt": "bee\nchat\n" });
       expect(await agentReads(impl, ["a.txt", "b.txt"])).toEqual(["one\n", "bee\nchat\n"]);
     }, name);

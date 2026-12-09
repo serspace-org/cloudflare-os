@@ -237,6 +237,12 @@ type AgentPassOutcome =
 type AgentProgress = {
   executionId: string;
   barrierSequence: number;
+  /**
+   * Whether this execution already posted its "agentStart" preprocess trace. Survives the
+   * passes of one runAgent call (provider retries, compaction reloads) so the trace is logged
+   * once per turn, not per pass.
+   */
+  agentStartLogged?: boolean;
 };
 
 /**
@@ -640,6 +646,14 @@ export interface AgentHooks {
   consumeCapturedActions(chatId: number)
       : {actions: number[], accessedGadget: boolean, awaitDecision: boolean} | undefined;
   emitChatStreamEvent(chatId: number, event: AiChatStreamEvent): void;
+
+  /**
+   * Posts a display-only "preprocessLog" row to the chat (see AiChatMessageBody): a
+   * session-lifecycle trace that renders inline but never enters model context. The agent loop
+   * calls this once per execution, right before its first model request.
+   */
+  postPreprocessLog(chatId: number, author: AiChatAuthorInfo,
+      stage: "input" | "agentStart" | "settled", detail: string): void;
 
   /**
    * Fetch the model-facing snapshot persisted for an agent step's "message" record, if any (see
@@ -3302,10 +3316,10 @@ async function runAgentPass(
         // No need to tell the agent about this.
         break;
 
-      // PREPROCESS-LOGGING: a display-only "preprocessLog" row (see AiChatMessageBody in
-      // workshop-shared) would be skipped here the same way, so it never enters model context.
-      // This switch is exhaustive (msg satisfies never below), so adding the variant without a
-      // case here is a compile error -- add the case alongside these.
+      // A display-only preprocess trace (see AiChatMessageBody): the input/agentStart/settled
+      // rows the overseer posts around the turn. Never model input.
+      case "preprocessLog":
+        break;
 
       default:
         msg satisfies never;
@@ -4771,14 +4785,17 @@ async function runAgentPass(
   };
 
   // Every request of this pass leads with the system prompt and the tools.
-  // PREPROCESS-LOGGING ("before_agent_start" equivalent): at this point the pass has the
-  // complete first model request -- systemPromptSlots, modelMessages replayed from the chat log
-  // above, and the tool list -- but nothing has been sent yet. This is where a Clairic/Clef-style
-  // preprocess (classify the prompt, extract task/paths/files-touched, pick a lane) would run,
-  // and where its trace would be emitted via emitStreamEvent above / persisted as a display-only
-  // row via hooks.commitAgentStep's message path. The pi extension's order is mirrored: input
-  // arrives in OverseerImpl.#prepareChatMessage (raw, pre-slash-expansion) and the turn settles
-  // in OverseerImpl's #runAgentTurnWithContext finally block.
+  // The turn's "agentStart" preprocess trace, posted once per execution (retries and
+  // compaction reloads reuse the same AgentProgress, so the flag holds across passes). This is
+  // the pi extension's before_agent_start equivalent: the history is replayed, the tools are
+  // defined, and nothing has been sent yet. The "input" row is posted where the prompt is
+  // committed (OverseerImpl.#commitPreparedChatMessage) and the "settled" row where the turn
+  // ends (OverseerImpl.#runAgentTurnWithContext's finally).
+  if (!progress.agentStartLogged) {
+    progress.agentStartLogged = true;
+    hooks.postPreprocessLog(chatId, author, "agentStart",
+        `model ${handle.model.id}: ${modelMessages.length} history messages, ${toolList.length} tools`);
+  }
   let leadingSystemMessage: SystemMessage = {
     ...systemMessage, toolsAdded: toolList.map(toToolDeclaration),
   };

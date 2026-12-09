@@ -178,6 +178,12 @@ function isCountableChatMessage(message: StoredChatMessage): boolean {
     (!!message.message.trim() || !!message.attachments?.length);
 }
 
+/** One line of a committed prompt for a "preprocessLog" row's detail, capped like a chat-list preview. */
+function previewForPreprocessLog(text: string): string {
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  return oneLine.length > 80 ? oneLine.slice(0, 80) + "\u2026" : oneLine;
+}
+
 function headForMessage(meta: AiChatMetadata, message?: StoredChatMessage): ChatTimelineHead {
   return message && isCountableChatMessage(message) ? {chatTitle: meta.title, latestSequence: message.sequence,
     latestActivityAt: message.timestamp, latestMessagePreview: message.type === "message"
@@ -9931,13 +9937,10 @@ class OverseerImpl implements AgentHooks {
   // message. A result without a message suppresses only the generated message, not the invocation.
   // `chatId` is the existing chat the command runs in, to which its reads are attributed; a new
   // chat's first command runs before the chat exists, so its reads go to the workspace context.
-  // PREPROCESS-LOGGING ("input" stage equivalent): this is the raw-text boundary, before
-  // slash-command/skill expansion -- the pi extension's `input` event. `message` is what the user
-  // submitted; `prepared.message` (or a slash command's expansion) is what becomes the durable
-  // user row via #commitPreparedChatMessage and then the agent turn's prompt. A trace here would
-  // log both, e.g. by emitting a preprocessLog stream event via the chat's LiveChatContext or by
-  // appending a display-only row next to the generated message. Every entry path funnels through
-  // here: newChat, postChatMessage's steers, and spawned-agent callbacks.
+  // The turn's "input" preprocess trace (see AiChatMessageBody's "preprocessLog") is posted by
+  // #commitPreparedChatMessage, right after the message it traces, so it lands whether the
+  // prompt came from a new chat, a follow-up message, or a slash command's expansion. Steers
+  // never reach it: they queue and are logged by takeSteers at the step boundary that reads them.
   async #prepareChatMessage(
       message: string | SlashCommandRequest,
       hasAttachments: boolean, chatId?: number): Promise<PreparedChatMessage> {
@@ -10041,8 +10044,9 @@ class OverseerImpl implements AgentHooks {
       attachments: ChatAttachmentRef[] | undefined,
       formats: MessageFormatRef[] | undefined,
       focus: MessageFocus | undefined,
-      scratchWorktree?: PreparedScratchWorktree,
-      attachmentSourceCommit?: string): void {
+      scratchWorktree: PreparedScratchWorktree | undefined,
+      attachmentSourceCommit: string | undefined,
+      startsAgentTurn: boolean): void {
     this.#validateCapsules(chatId, capsules);
     let stampedFocus = this.#stampFocus(chatId, focus);
     // Format references describe the text the user wrote, which for a slash command is its
@@ -10079,6 +10083,14 @@ class OverseerImpl implements AgentHooks {
         formats,
         focus: stampedFocus,
       });
+      // The "input" preprocess trace: the prompt this turn runs on, as committed (for a slash
+      // command, its expansion). Sits right after the message it traces, before the turn starts.
+      // Only when a turn starts: a human-only chat's notes are not a turn's input, so they trace
+      // nothing (matching the agentStart/settled rows, which only a turn posts).
+      if (startsAgentTurn) {
+        this.postPreprocessLog(chatId, author, "input",
+            `prompt (slash expansion): "${previewForPreprocessLog(prepared.message)}"`);
+      }
       return;
     }
 
@@ -10101,6 +10113,12 @@ class OverseerImpl implements AgentHooks {
       formats,
       focus: stampedFocus,
     });
+    // The "input" preprocess trace: the prompt this turn runs on, as the user submitted it.
+    // Only when a turn starts, matching the slash branch above and the agentStart/settled rows.
+    if (startsAgentTurn) {
+      this.postPreprocessLog(chatId, author, "input",
+          `prompt: "${previewForPreprocessLog(prepared.message)}"`);
+    }
   }
 
   async newChat(
@@ -10143,7 +10161,8 @@ class OverseerImpl implements AgentHooks {
 
       this.#commitPreparedChatMessage(
           chatId, timestamp, userMeta.profile, prepared, capsules, canonicalAttachments, formats,
-          focus, scratchWorktree, scratchWorktree?.commitId);
+          focus, scratchWorktree, scratchWorktree?.commitId,
+          prepared.message !== undefined && userMeta.aiModel !== undefined);
     });
 
     if (prepared.message !== undefined && userMeta.aiModel) {
@@ -10249,7 +10268,8 @@ class OverseerImpl implements AgentHooks {
         this.storage.chatMeta.put(meta);
         this.#commitPreparedChatMessage(
             chatId, meta.lastActive, userMeta.profile, prepared, capsules, canonicalAttachments,
-            formats, focus, preparedScratchWorktree, attachmentSourceCommit);
+            formats, focus, preparedScratchWorktree, attachmentSourceCommit,
+            runsAgentTurn && userMeta.aiModel !== undefined);
         if (scratchWorktree && attachmentFiles.size) {
           this.#appendWorkspaceAttachments(chatId, scratchWorktree, attachmentChanges, userMeta.profile);
         }
@@ -10629,6 +10649,9 @@ class OverseerImpl implements AgentHooks {
     // reflects the spend this turn just incurred, rather than waiting for the cache TTL to lapse.
     let byokOwnerStub: DurableObjectStub<UserDurableObject> | undefined;
     let finished = false;
+    // Whether runAgent was entered, so the "settled" preprocess trace is posted only for
+    // turns that ran (not storage-limit or entitlement refusals, which end the turn before it).
+    let agentRan = false;
     // Why the turn ended early, posted in the `finally`.
     let failure: {message: string, code?: string} | undefined;
     // The turn's last model request, kept warm while the chat is viewed (see ChatCacheWarmer).
@@ -10737,6 +10760,7 @@ class OverseerImpl implements AgentHooks {
         controller.signal.throwIfAborted();
 
         await this.#migrateChatAttachments(chatId);
+        agentRan = true;
         lastRequest = await runAgent(
             this, chosenModel, chatId, aiModel.profile, controller.signal, initiator, aiModel.config);
         finished = true;
@@ -10815,6 +10839,15 @@ class OverseerImpl implements AgentHooks {
         if (owns()) {
           // Posted past the turn's last await, so a steer sent as the turn winds down still lands
           // before the error, which must stay last for Retry to show.
+          // The turn's "settled" preprocess trace (see AiChatMessageBody's "preprocessLog"): the
+          // pi extension's agent_settled -- the run is fully done (all steps persisted, error row
+          // posted by the call just below), and #finishAgentTurn may start the next turn from a
+          // queued steer right after. Before the error row so the error stays the chat's last
+          // message; a stopped turn's outcome comes through failure.code ("stopped").
+          if (agentRan) {
+            this.postPreprocessLog(chatId, aiModel.profile, "settled",
+                `outcome: ${failure ? failure.code ?? "error" : "ok"}`);
+          }
           if (failure) {
             this.postAgentErrorMessage(chatId, aiModel.profile, failure.message, failure.code);
           }
@@ -10853,13 +10886,6 @@ class OverseerImpl implements AgentHooks {
 
           // A failed turn logged its unread steers before its error (see postAgentErrorMessage),
           // so it starts no follow-up, which would likely fail the same way.
-          // PREPROCESS-LOGGING ("settled" stage equivalent): the pi extension's agent_settled --
-          // the turn is fully done (all steps persisted, error rows posted, activeAgent cleared)
-          // and this call may start the next one from a queued steer, exactly like agent_settled
-          // being the final idle signal after retries and queued follow-ups. The outcome variant is
-          // the turnLogger.debug("agent run finished", {outcome}) calls above (ok/stopped/error/
-          // storage_full/usage_limit); a durable settled-trace row would be posted here, after
-          // postAgentErrorMessage, so it stays the chat's last message.
           this.#finishAgentTurn(chatId, {aiModel, initiator, initiatorUserId});
         }
       }
@@ -12287,6 +12313,27 @@ class OverseerImpl implements AgentHooks {
     if (code !== "stopped" && !meta.lastTurnFailed) {
       this.storage.chatMeta.put({...meta, lastTurnFailed: true});
     }
+  }
+
+  // AgentHooks.postPreprocessLog: posts a display-only "preprocessLog" row (see
+  // AiChatMessageBody). Direct storage put, like postAgentErrorMessage, so the row lands even
+  // mid-turn and reaches subscribers through the chats collection's watchers. Never model
+  // input (agent.ts's replay skips it) and never countable or participation.
+  postPreprocessLog(chatId: number, author: AiChatAuthorInfo,
+      stage: "input" | "agentStart" | "settled", detail: string): void {
+    if (!this.storage.chatMeta.get(chatId)) {
+      // Chat thread deleted?
+      return;
+    }
+    this.storage.chats.put({
+      chatId,
+      sequence: this.nextChatSequence(chatId),
+      timestamp: this.getChatTimestamp(),
+      author,
+      type: "preprocessLog",
+      stage,
+      detail,
+    });
   }
 
   // Auto-generate a title for the given

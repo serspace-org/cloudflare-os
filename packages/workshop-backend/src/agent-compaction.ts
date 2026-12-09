@@ -77,7 +77,7 @@ export function shouldCompactChat(contextTokens: number, inputBudget: number): b
  */
 export function isCompactionTurn(newestFirst: Iterable<AiChatMessage>): boolean {
   for (let msg of newestFirst) {
-    if (msg.type === "error" || msg.type === "changes" ||
+    if (msg.type === "error" || msg.type === "changes" || msg.type === "preprocessLog" ||
         (msg.type === "agentNudge" && msg.text === undefined)) {
       continue;
     }

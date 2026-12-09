@@ -7548,16 +7548,22 @@ export type AiChatMessageBody = {
   resources: AlwaysAvailableResource[];
 } | {
   /**
-   * PREPROCESS-LOGGING (durable session-log row): a display-only variant such as
-   * `{type: "preprocessLog", stage, detail}` would be added here, mirroring pi's
-   * preprocess-input extension (`~pi/extensions/preprocess-input/index.ts` in the Exoself
-   * checkout): an inline trace that persists in the chat log and is rendered by the client
-   * but never enters model context. Two things keep it out of the prompt: (1) the replay switch
-   * in workshop-backend/src/agent.ts must skip it (the "error" case there is the template),
-   * and (2) any model-facing snapshot must never be derived from it. The client render goes in
-   * ChatInterface.tsx's message handling (see the "slashCommand"/"error" cases). Emitted via
-   * OverseerImpl.addChatMessages, like postAgentErrorMessage does for "error".
+   * A display-only preprocess trace row, the durable equivalent of the pi preprocess-input
+   * extension's inline entries: what the committed prompt was ("input"), the request the
+   * agent is about to send ("agentStart"), and how the turn ended ("settled"). Rendered in
+   * the chat like "error" rows are, but never enters model context: agent.ts's history replay
+   * skips it, it carries no modelData snapshot, and it is neither countable nor participation
+   * (see isCountableChatMessage / isChatParticipation). Posted before an "error" row so the
+   * error stays the chat's last message (Retry and resume read that).
    */
+  type: "preprocessLog";
+
+  /** Which lifecycle stage the row traces. */
+  stage: "input" | "agentStart" | "settled";
+
+  /** What happened at that stage, for display only. */
+  detail: string;
+} | {
   /**
    * Indicates that the agent run ended with an error (e.g. LLM API failure, server
    * restart). This is displayed to the user with a "retry" button, but is NOT included in the
@@ -8439,15 +8445,12 @@ export type AiChatStreamEvent = {
   toolCallId: string;
   delta: string;
 };
-// PREPROCESS-LOGGING (transient stream event): a variant such as
-// `{type: "preprocessLog", stage, detail}` would be added here for during-the-turn traces
-// (the pi extension's "input"/"agentStart" equivalents, or a Clairic/Clef-style preprocess
-// that runs before the first model request). Emitted from the agent loop via
-// AgentHooks.emitChatStreamEvent; the client renders it in ChatInterface.tsx's stream()
-// switch and discards it when the durable rows land or activeAgent clears, exactly like the
-// other provisional events above. Unlike the durable AiChatMessageBody variant, this one
-// leaves no trace in storage -- it survives reconnects only via the generation/replay rules
-// in AiChatSubscriber.streamGeneration.
+// PREPROCESS-LOGGING (transient stream event, not implemented): the durable "preprocessLog"
+// AiChatMessageBody variant above is what the preprocess hooks post. A transient
+// AiChatStreamEvent variant such as {type: "preprocessLog", stage, detail} would remain an
+// alternative for live-only traces (pi's per-delta rendering): emitted from the agent loop via
+// AgentHooks.emitChatStreamEvent, rendered in ChatInterface.tsx's stream() switch, and discarded
+// when the durable rows land or the chat's activeAgent clears. It leaves no trace in storage.
 
 /** Interface implemented by the client to receive action-log upserts. */
 export interface ActionsSubscriber {

@@ -67,16 +67,18 @@ it("elides a step's reads and searches when the user reverts the step", async ()
   });
 
   // The connection request ends the turn after the step persists, before the model sees the
-  // step's results; it sees them only when the next turn replays the history.
+  // step's results; it sees them only when the next turn replays the history. The turn's
+  // display-only preprocessLog rows (input/agentStart/settled) are not part of that history.
   const result = await session.runTurn("Write the secret, read it back, and connect.");
   expect(result.outcome).toEqual({ status: "completed" });
   expect(model.requests).toHaveLength(2);
-  expect(result.history.slice(-3).map(msg => msg.type))
+  const modelHistory = result.history.filter(msg => msg.type !== "preprocessLog");
+  expect(modelHistory.slice(-3).map(msg => msg.type))
       .toEqual(["message", "connectionRequest", "changes"]);
 
   // Reverting the step starts at its "changes" message. The read result must not outlive the
   // content it saw, even with the request record between the two messages.
-  const stepChanges = result.history.at(-1);
+  const stepChanges = modelHistory.at(-1);
   if (stepChanges === undefined) throw new Error("No history");
   await session.revertChanges(stepChanges.sequence);
 
