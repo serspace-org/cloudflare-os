@@ -1808,15 +1808,37 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
 
   /**
    * Internal only: add a model request's estimated cost to the account's running total, which the
-   * allowance is checked against. Best-effort by nature -- the figure comes from the deployment's
-   * own accounting, which an AI Gateway log can revise and a Durable Object restart can lose (see
-   * OverseerDurableObject's #addRequestCost) -- so it never throws and never refuses: a caller
-   * recording a cost has already incurred it.
+   * allowance is checked against. Best-effort by nature -- the figures are the deployment's own
+   * accounting, which an AI Gateway log can revise -- so it never throws and never refuses: a
+   * caller recording a cost has already incurred it. The Overseer reaches this through
+   * applyModelSpendCharge(), which makes each charge durable and redelivery-safe; this remains
+   * the primitive that applies one.
    */
   recordModelSpend(usd: number): void {
     if (!Number.isFinite(usd) || usd <= 0) return;
     const totals = this.storage.modelUsage.get();
     this.storage.modelUsage.put({ ...totals, spendUsd: totals.spendUsd + usd });
+  }
+
+  /**
+   * Internal only: apply one charge from a workspace's spend-charge journal (OverseerImpl's
+   * #addChatCost), which delivers each charge at least once and deletes it only on this ack --
+   * so the ack can be lost and the same charge delivered again. Idempotent by watermark: the
+   * highest sequence this journal epoch has had applied, under which every delivery is a replay,
+   * since the journal delivers in sequence order. A workspace reinitialised with empty storage
+   * starts a new epoch, whose sequence starts over, so its first charge is not mistaken for a
+   * replay of the old journal's. Charges are attributed to the workspace that produced them, not
+   * to whoever sent the message, as the allowance always was.
+   */
+  applyModelSpendCharge(workspaceId: string, epoch: string, seq: number, usd: number): void {
+    if (!Number.isFinite(usd) || usd <= 0) return;
+    this.storage.transaction(() => {
+      const mark = this.storage.workspaceSpendWatermarks.get(workspaceId);
+      if (mark !== undefined && mark.epoch === epoch && seq <= mark.seq) return;
+      this.storage.workspaceSpendWatermarks.put(
+          mark !== undefined && mark.epoch === epoch ? { ...mark, seq } : { workspaceId, epoch, seq });
+      this.recordModelSpend(usd);
+    });
   }
 
   /**

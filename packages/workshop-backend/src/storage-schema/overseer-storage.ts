@@ -1459,6 +1459,16 @@ export function makeOverseerStorage(storage: DurableObjectStorage) {
       codeVersion: 0,
       totalCost: 0,
 
+      // The spend-charge journal's sequence counter (see spendCharges), bumped in the same
+      // transaction that queues a charge, so delivery order is the journal's order.
+      spendChargeSeq: 0,
+
+      // Identifies this incarnation of the workspace's spend-charge journal to the owner's
+      // watermark (see UserDurableObject.applyModelSpendCharge). A workspace reinitialised with
+      // empty storage starts its sequence over, so the epoch is what keeps the new journal's
+      // first charge from reading as a replay of the old one's.
+      spendJournalEpoch: <string | undefined>undefined,
+
       // Next workpiece ID. This is called `nextGatekeeperId` for historical reasons (it predates
       // the ability to have multiple gadgets per workspace), but it is actually used to allocate
       // workpiece IDs of any type.
@@ -1545,6 +1555,17 @@ export function makeOverseerStorage(storage: DurableObjectStorage) {
       // entries have no `profileId`. `parts`, `hookIds` and `seq` are optional fields
       // added without a version bump: a row from before has none of them.
       pendingUserUpdates: collection<PendingUserUpdate>()({primaryKey: "userId"}),
+      // A model request's cost, waiting to reach the owner's account total. Queued in the same
+      // transaction as the chat and workspace totals it mirrors (OverseerImpl's #addChatCost),
+      // delivered in sequence order by the alarm until the owner's User Durable Object
+      // acknowledges each one, and deleted only then. New and empty everywhere, so no version
+      // bump: the alarm finds nothing to drain on workspaces from before.
+      spendCharges: collection<QueuedSpendCharge>()({primaryKey: "seq"}),
+      // An AI Gateway log whose cost has not been booked yet, keyed by its id, which is unique
+      // to the one request. The id is persisted before the first read, so a Durable Object
+      // restart between the request and the read can no longer lose the cost. Also new and
+      // empty everywhere.
+      pendingGatewayCosts: collection<PendingGatewayCost>()({primaryKey: "logId"}),
       // Chats whose changes (new visible messages, new notifications, renames, deletion) haven't yet
       // reached enrolled owners/build collaborators, or a one-off approval recipient.
       // Written in the same transaction as the change itself, so the update isn't
@@ -1933,6 +1954,50 @@ export type PendingUserUpdate = {
    * nothing was queued during its send.
    */
   seq?: number;
+};
+
+/** One charge on the owner's model spending allowance, waiting to reach the account's running
+ *  total (UserDurableObject's `modelUsage.spendUsd`). Queued in sequence order beside the chat
+ *  and workspace totals it mirrors (OverseerImpl's `#addChatCost`) and delivered by
+ *  `#drainSpendCharges`, which deletes a charge only once the owner's User Durable Object has
+ *  applied it. The three totals -- chat, workspace, account -- then drift only by what delivery
+ *  gives up on, never by what this workspace wrote. */
+export type QueuedSpendCharge = {
+  /** The charge's sequence in this workspace's journal, from the `spendChargeSeq` singleton. */
+  seq: number;
+  /** The cost in dollars, exactly as the chat's and the workspace's totals took it. */
+  usd: number;
+  /** When the charge was queued; one undelivered for `SPEND_CHARGE_MAX_AGE_MS` is dropped. */
+  queuedAt: Date;
+  /** Delivery attempts so far; each failure backs off the next. */
+  attempts: number;
+  /** When delivery may next be attempted, epoch ms; 0 while the charge is due at once. */
+  notBefore: number;
+};
+
+/**
+ * A request that went through an AI Gateway, whose cost is read from the gateway's log for it
+ * rather than taken from the catalog-priced estimate. Keyed by the log id, unique to the one
+ * request, so a cost is booked at most once however often the drain runs. The token the original
+ * fetch would have used is deliberately not kept: the drain re-resolves it (see
+ * OverseerImpl's `#resolveGatewayLogRoute`), so no credential persists here.
+ */
+export type PendingGatewayCost = {
+  /** The log's id, from the response's `cf-aig-log-id` header. */
+  logId: string;
+  chatId: number;
+  /** The log's gateway, and its account where the HTTPS arm read it (the binding arm has none). */
+  route: { gateway: string; accountId?: string };
+  /** The catalog-priced estimate to book where the log cannot be read. */
+  estimatedCost: number | undefined;
+  /** Whether booking the cost moves the chat's last-active time (see `#addChatCost`). */
+  isActivity: boolean;
+  /** When the record was queued. */
+  queuedAt: Date;
+  /** Read attempts so far; the estimate is booked once they run out. */
+  attempts: number;
+  /** When the log may next be read, epoch ms; 0 while a read is due at once. */
+  notBefore: number;
 };
 
 /**

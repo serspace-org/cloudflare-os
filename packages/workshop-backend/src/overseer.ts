@@ -34,7 +34,7 @@ import {
   type AiChatAgentContext, type BindingRecord,
   type BlueprintGadgetRecord, type BoundHookRecord, type ChatBindingEntry,
   type ChatChangeBoundaryRecord, type ChatChangeRecord, type ChatFanoutStart, type CompactionCheckpoint,
-  type GadgetRecord, type GatekeeperCaller, type PendingUserUpdate,
+  type GadgetRecord, type GatekeeperCaller, type PendingGatewayCost, type PendingUserUpdate,
   type GatekeeperClass, type GatekeeperRecord, type ObserverRecord, type OverseerStorage,
   isChatParticipation, type StoredAssistantMessage, type StoredChatMessage, type StoredChatMetadata,
   type WorkpieceRecord, type WorktreeRecord,
@@ -62,7 +62,6 @@ import {
 import { AgentTurnError, completeText } from "./ai-invoke";
 import { isModelEntitlementRefusal } from "./model-entitlement.js";
 import {
-  AiGatewayLogRetryableError,
   getAiGatewayConfig,
   getAiGatewayLogCost,
   type AiGatewayLogRoute,
@@ -121,7 +120,7 @@ import { reportIssue } from "@gadgets/observability/error-reporting";
 import type { ProductAnalyticsConnectionType, ProductAnalyticsGadgetInput } from "./analytics";
 import { checkUsageAndBalance } from "./ai-gateway-billing/limits/usage-checker";
 import { normalizeAgentCatalog } from "./agent-catalog";
-import { refreshCachedBalance } from "./ai-gateway-billing/cloudflare/connection-service";
+import { refreshCachedBalance, resolveConnection } from "./ai-gateway-billing/cloudflare/connection-service";
 import {
   SharingManager, SharingCaller, accessIncludesGadget, accessIncludesLiveGadget,
 } from "./sharing";
@@ -706,6 +705,24 @@ const ALARM_HANDLER_BUDGET_MS = 10 * 60_000;
 // that budget is exhausted; agent resumes have their own per-execution budget below.
 const ALARM_MAX_RETRIES = 6;
 const AGENT_RESUME_MAX_ATTEMPTS = 4;
+
+// The backoff a durable-cost journal retries on: a doubling, second-scale wait -- the first
+// failure waits a second, as the gateway-log read's former in-memory loop did -- capped by the
+// caller: a minute for a log that has not answered, an hour for a charge the owner's Durable
+// Object has not taken.
+function costRetryBackoffMs(attempts: number, capMs: number): number {
+  return Math.min(1_000 * 2 ** Math.max(0, attempts - 1), capMs);
+}
+
+// How many times a gateway log is read for its cost before the catalog-priced estimate recorded
+// beside it is booked instead. Six attempts span about half a minute of backoff: long enough for
+// a log that lands moments after its request, short enough that a missing cost does not hang.
+const GATEWAY_COST_MAX_ATTEMPTS = 6;
+
+// How long a spend charge is retried before it is dropped. The owner's Durable Object is
+// normally a heartbeat away; a charge still undelivered after this is one nobody could take,
+// and goes the way of an expired notification delivery: dropped, with a log line.
+const SPEND_CHARGE_MAX_AGE_MS = 30 * 24 * 60 * 60_000;
 
 // The agent-authored records Overseer.waitForAgent() returns (see there).
 const WAIT_FOR_AGENT_RESULT_TYPES =
@@ -1405,6 +1422,15 @@ class OverseerImpl implements AgentHooks {
       times.push(this.#unreadRetryAt || Date.now() + 1_000);
     }
 
+    // The durable-cost journals: a charge queued against the owner's allowance, or a gateway log
+    // whose cost has not been booked yet. Their drains set these retry times as they fail.
+    if ([...this.storage.spendCharges.list({limit: 1})].length) {
+      times.push(this.#spendChargeRetryAt || Date.now() + 1_000);
+    }
+    if ([...this.storage.pendingGatewayCosts.list({limit: 1})].length) {
+      times.push(this.#gatewayCostRetryAt || Date.now() + 1_000);
+    }
+
     // Outstanding agent work: see #agentKeepAliveTime for why it is set once and held.
     let hasAgentWork = this.#runningAgents.size > 0 ||
         [...this.storage.activeAgents.list()].some(r => this.storage.chatMeta.get(r.chatId)?.activeAgent) ||
@@ -1484,6 +1510,8 @@ class OverseerImpl implements AgentHooks {
           this.drainAllPendingAgentCalls(),
           this.deliverDirtyChats(),
           this.deliverUserUpdates(),
+          this.#drainSpendCharges(),
+          this.#drainPendingGatewayCosts(),
         ]);
         for (let result of results) {
           if (result.status === "rejected") throw result.reason;
@@ -1508,6 +1536,15 @@ class OverseerImpl implements AgentHooks {
   // waits on may be a request (see #headStateChanged()).
   #waitingStale = new Map<number, boolean>();
   #userUpdatesRetryAt = 0;
+  // When the alarm next tries the durable-cost journals: the earliest backoff a failed delivery
+  // or log read left, or 0 while the next attempt is due at once (the journals are the concerns
+  // these times belong to in #updateAlarm).
+  #spendChargeRetryAt = 0;
+  #gatewayCostRetryAt = 0;
+  // The drains in flight, so an eager pass shares the alarm's rather than racing it: each keeps
+  // its own journal's order (see #drainSpendCharges for why order is load-bearing).
+  #spendChargeDrain?: Promise<void>;
+  #gatewayCostDrain?: Promise<void>;
   // The pass of deliverUserUpdates() reading the queue and starting sends, and what that call
   // settles with: once the sends it started, and those in flight it left alone, have settled.
   #userUpdatePass?: Promise<void>;
@@ -11204,19 +11241,116 @@ class OverseerImpl implements AgentHooks {
 
   // Adds a model request's cost to the chat's and workspace's totals: the cost AI Gateway logged
   // for it where it went through one, else the catalog-priced estimate in `usage`. See
-  // #addChatCost for `isActivity`.
+  // #addChatCost for `isActivity`. Still best-effort UI accounting rather than a billing record,
+  // but a logged cost is now journaled before it is read, so a restart can no longer lose it.
   #addRequestCost(chatId: number, usage: Usage | undefined, aiGatewayLogId: string | undefined,
                   aiGatewayLogRoute: AiGatewayLogRoute | undefined, isActivity: boolean) {
     if (aiGatewayLogId && aiGatewayLogRoute) {
-      // Best-effort UI accounting only. The log ID is not persisted, so a DO restart can lose
-      // this update. Do not use this total as a billing source of truth.
-      void this.#getCostFromAiGateway(
-          chatId, aiGatewayLogRoute, aiGatewayLogId, usage?.cost.total, isActivity);
+      // Persist the log id before it is read: the read is a separate request that can outlast
+      // this invocation, and the id used to survive only in memory. The token does not persist
+      // -- the drain re-resolves whose account the log lives in (see #resolveGatewayLogRoute).
+      this.storage.pendingGatewayCosts.put({
+        logId: aiGatewayLogId,
+        chatId,
+        route: {
+          gateway: aiGatewayLogRoute.gateway,
+          ...("accountId" in aiGatewayLogRoute ? {accountId: aiGatewayLogRoute.accountId} : {}),
+        },
+        estimatedCost: usage?.cost.total,
+        isActivity,
+        queuedAt: new Date(),
+        attempts: 0,
+        notBefore: 0,
+      });
+      this.#requestGatewayCostDelivery();
     } else if (usage?.cost.total) {
       // No AI Gateway log to consult (direct provider access, or a gateway response that didn't
       // surface a log id): fall back to the caller's catalog-priced estimate.
       this.#addChatCost(chatId, usage.cost.total, isActivity);
     }
+  }
+
+  // Have the drain read what #addRequestCost just journaled, past the transaction the journaling
+  // may sit in (an agent step's barrier): a microtask cannot run inside a synchronous
+  // transaction, so the drain always reads committed storage. Coalesced behind any drain in
+  // flight, which the alarm joins rather than races.
+  #requestGatewayCostDelivery(): void {
+    this.ctx.waitUntil(Promise.resolve().then(() => this.#drainPendingGatewayCosts())
+        .catch((err: unknown) => this.logger.warn("gateway-cost delivery failed", {
+          event: "ai.gateway.cost.delivery.failed", error: err,
+        })));
+  }
+
+  // Read each pending gateway log's cost and book it, one log at a time, until one read is not
+  // due or none is left. A log that is not ready yet -- the ordinary case moments after its
+  // request -- backs off and waits for the alarm; a read that keeps failing is retried the same
+  // way, and once GATEWAY_COST_MAX_ATTEMPTS run out the catalog-priced estimate recorded beside
+  // it is booked, so the cost degrades to an estimate rather than being lost. Booking and
+  // deleting share one transaction, and the record is keyed by the log id, so a restart books a
+  // cost at most once. A chat deleted meanwhile books nothing (see #addChatCost) and still
+  // retires the record: there is nothing left to book it against.
+  async #drainPendingGatewayCosts(): Promise<void> {
+    if (this.#gatewayCostDrain) return this.#gatewayCostDrain;
+    let drain = (async () => {
+      for (;;) {
+        let [record] = [...this.storage.pendingGatewayCosts.list({limit: 1})];
+        if (record === undefined) break;
+        let cost: number | undefined;
+        if (record.attempts >= GATEWAY_COST_MAX_ATTEMPTS) {
+          cost = record.estimatedCost;
+        } else {
+          try {
+            let route = await this.#resolveGatewayLogRoute(record);
+            if (route === undefined) {
+              throw new Error("The log's account cannot be resolved to read it.");
+            }
+            cost = await getAiGatewayLogCost(this.env, route, record.logId);
+          } catch (err: unknown) {
+            record.attempts++;
+            record.notBefore = Date.now() + costRetryBackoffMs(record.attempts, 60_000);
+            this.storage.pendingGatewayCosts.put(record);
+            this.#gatewayCostRetryAt = record.notBefore;
+            this.#updateAlarm();
+            this.logger.warn("failed to fetch an AI Gateway cost log", {
+              event: "ai.gateway.cost.log.fetch.failed", logId: record.logId,
+              attempts: record.attempts, error: err,
+            });
+            break;
+          }
+        }
+        this.storage.transaction(() => {
+          // A logged cost of zero is a free request; the estimate is not booked over it.
+          if (cost) this.#addChatCost(record.chatId, cost, record.isActivity);
+          this.storage.pendingGatewayCosts.delete(record.logId);
+        });
+      }
+      if (![...this.storage.pendingGatewayCosts.list({limit: 1})].length) {
+        this.#gatewayCostRetryAt = 0;
+      }
+    })();
+    return this.#gatewayCostDrain = drain.finally(() => { this.#gatewayCostDrain = undefined; });
+  }
+
+  // The route a pending gateway log is read through, rebuilt at delivery time from what needs no
+  // persisting: the binding arm takes no credentials, and the HTTPS arm's token is the
+  // deployment config's when the log is the deployment's own gateway, or the owner's connected
+  // grant when the request was billed to their account -- a token stored in the record would
+  // outlive the grant it came from. Undefined when neither can be resolved.
+  async #resolveGatewayLogRoute(
+      record: PendingGatewayCost): Promise<AiGatewayLogRoute | undefined> {
+    let {gateway, accountId} = record.route;
+    if (accountId === undefined) return {gateway};
+    let config = getAiGatewayConfig(this.env);
+    if (config?.accountId === accountId && config.apiToken !== undefined) {
+      return {gateway, accountId, apiToken: config.apiToken};
+    }
+    let owner = this.#accountingOwner();
+    if (owner === undefined) return undefined;
+    let connection = await resolveConnection(this.env, owner);
+    if (connection.accessToken !== undefined && connection.accountId === accountId) {
+      return {gateway, accountId, apiToken: connection.accessToken};
+    }
+    return undefined;
   }
 
   getChatModelData(chatId: number, sequence: number): StoredAssistantMessage | undefined {
@@ -11258,48 +11392,102 @@ class OverseerImpl implements AgentHooks {
     // The same figure against the owner's spending allowance, charged where the workspace's own
     // total is: this is the one place a request's cost is known, and the allowance is deliberately
     // measured by the same best-effort accounting the UI shows rather than a second estimate.
-    // Fire-and-forget, as the cost itself is: a lost update under-counts a guard rail, while
-    // awaiting here would put a cross-object call on the path that records a turn's result.
-    this.#accountingOwner()?.recordModelSpend(cost)
-        .catch((err: unknown) => this.logger.warn("failed to charge a model request to its owner", {
-          event: "user.entitlement.spend.failed", error: err,
-        }));
+    // The charge is journaled here -- inside the caller's transaction where one is open, most
+    // commonly an agent step's barrier, so the chat, the workspace and the journal move together
+    // -- and #drainSpendCharges() delivers it afterwards. The fire-and-forget cross-object call
+    // this replaced could be lost to a User Durable Object restart, which left the account's
+    // total permanently below the sums the UI shows; a journaled charge is retried until the
+    // owner's Durable Object acknowledges it, and counted there exactly once. A workspace with no
+    // owner has no allowance to charge: a test's, or one being deleted.
+    if (this.ownerId !== undefined) {
+      let seq = this.storage.spendChargeSeq.get() + 1;
+      this.storage.spendCharges.put(
+          {seq, usd: cost, queuedAt: new Date(), attempts: 0, notBefore: 0});
+      this.storage.spendChargeSeq.put(seq);
+      this.#requestSpendChargeDelivery();
+    }
   }
 
-  // Fetches an AI Gateway log entry and adds the cost to the given chat ID's cost indicator.
-  // If the gateway can't produce a (positive) cost -- fetch failure, or the gateway doesn't
-  // price this model -- falls back to `estimatedCost` (the caller's catalog-priced estimate)
-  // so the indicator degrades to an estimate rather than silently omitting the turn.
-  //
-  // TODO: Get AI gateway to add cost data to response headers -- it's dumb that we need a
-  //   separate request!
-  async #getCostFromAiGateway(chatId: number, route: AiGatewayLogRoute, aiGatewayLogId: string,
-                              estimatedCost: number | undefined, isActivity: boolean) {
-    let cost: number | undefined;
-    try {
-      for (let attempt = 0; attempt < 4; ++attempt) {
-        try {
-          cost = await getAiGatewayLogCost(this.env, route, aiGatewayLogId);
-          break;
-        } catch (err) {
-          if (!(err instanceof AiGatewayLogRetryableError) || attempt === 3) throw err;
-          await scheduler.wait(1000 * 2 ** attempt);
-        }
-      }
-    } catch (err) {
-      // This is an async operation without any caller waiting so there's not much we can do with
-      // this error beyond falling back to the estimate below.
-      // TODO: If we ever use this for billing we'll want to make it more reliable, perhaps by
-      //   storing unfetched log IDs in storage and retrying fetches.
-      this.logger.warn("failed to fetch AI Gateway cost log", {
-        event: "ai.gateway.cost.log.fetch.failed", error: err,
-      });
-    }
+  // Have the drain deliver what #addChatCost just journaled, past the transaction the journaling
+  // may sit in: a microtask cannot run inside a synchronous transaction, so the drain always
+  // reads committed storage. Coalesced behind any drain in flight, which the alarm joins.
+  #requestSpendChargeDelivery(): void {
+    this.ctx.waitUntil(Promise.resolve().then(() => this.#drainSpendCharges())
+        .catch((err: unknown) => this.logger.warn("spend-charge delivery failed", {
+          event: "user.entitlement.spend.delivery.failed", error: err,
+        })));
+  }
 
-    cost ||= estimatedCost;
-    if (cost) {
-      this.#addChatCost(chatId, cost, isActivity);
+  // The journal's epoch, minted on first use: it identifies this incarnation of the workspace to
+  // the owner's watermark (see applyModelSpendCharge), because a workspace reinitialised with
+  // empty storage starts its sequence over, and its first charge must not read as a replay.
+  #spendJournalEpoch(): string {
+    let epoch = this.storage.spendJournalEpoch.get();
+    if (epoch === undefined) {
+      epoch = crypto.randomUUID();
+      this.storage.spendJournalEpoch.put(epoch);
     }
+    return epoch;
+  }
+
+  // Deliver the journaled spend charges to the owner's account, in sequence order, until one
+  // fails or the journal empties. Order is what makes the owner's watermark sound: a charge is
+  // redelivered only when its ack was lost, never out of order, so "the highest sequence
+  // applied" identifies every replay (see applyModelSpendCharge). A charge still undelivered
+  // after SPEND_CHARGE_MAX_AGE_MS is dropped with a log, as the notification outbox drops an
+  // expired delivery: a charge nobody could take is garbage, not a debt.
+  async #drainSpendCharges(): Promise<void> {
+    if (this.#spendChargeDrain) return this.#spendChargeDrain;
+    let drain = (async () => {
+      for (;;) {
+        let [charge] = [...this.storage.spendCharges.list({limit: 1})];
+        if (charge === undefined) break;
+        if (Date.now() - charge.queuedAt.valueOf() > SPEND_CHARGE_MAX_AGE_MS) {
+          this.storage.spendCharges.delete(charge.seq);
+          this.logger.warn("dropped a spend charge nobody has taken", {
+            event: "user.entitlement.spend.expired", seq: charge.seq, usd: charge.usd,
+          });
+          continue;
+        }
+        if (charge.notBefore > Date.now()) {
+          this.#spendChargeRetryAt = charge.notBefore;
+          this.#updateAlarm();
+          break;
+        }
+        let owner = this.#accountingOwner();
+        if (owner === undefined) {
+          // An owner that cannot be resolved is not coming back; the journal is undeliverable.
+          let dropped = 0;
+          for (let stale of this.storage.spendCharges.list()) {
+            this.storage.spendCharges.delete(stale.seq);
+            dropped++;
+          }
+          this.logger.warn("dropped spend charges with no owner to take them", {
+            event: "user.entitlement.spend.orphaned", count: dropped,
+          });
+          break;
+        }
+        try {
+          await owner.applyModelSpendCharge(
+              this.ctx.id.toString(), this.#spendJournalEpoch(), charge.seq, charge.usd);
+        } catch (err: unknown) {
+          charge.attempts++;
+          charge.notBefore = Date.now() + costRetryBackoffMs(charge.attempts, 60 * 60_000);
+          this.storage.spendCharges.put(charge);
+          this.#spendChargeRetryAt = charge.notBefore;
+          this.#updateAlarm();
+          this.logger.warn("failed to charge a model request to its owner", {
+            event: "user.entitlement.spend.failed", seq: charge.seq, error: err,
+          });
+          break;
+        }
+        this.storage.spendCharges.delete(charge.seq);
+      }
+      if (![...this.storage.spendCharges.list({limit: 1})].length) {
+        this.#spendChargeRetryAt = 0;
+      }
+    })();
+    return this.#spendChargeDrain = drain.finally(() => { this.#spendChargeDrain = undefined; });
   }
 
   #codeModeResolvers = new Map<string, (trace: TraceItem) => void>();

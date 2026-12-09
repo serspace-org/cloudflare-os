@@ -356,6 +356,15 @@ export function makeUserStorage(storage: DurableObjectStorage) {
       listingRevs: collection<{workspaceId: string; rev: number}>()({
         primaryKey: "workspaceId",
       }),
+      // The highest spend-charge sequence applied from each workspace (see
+      // UserDurableObject.applyModelSpendCharge): a charge delivered again at or under it is a
+      // replay. One row per workspace that has ever charged this account, keyed by the
+      // workspace's Durable Object id; a workspace reinitialised under the same id resets its
+      // row with a new journal epoch rather than reusing it. New, so no version bump.
+      workspaceSpendWatermarks:
+          collection<{workspaceId: string; epoch: string; seq: number}>()({
+        primaryKey: "workspaceId",
+      }),
     },
     singletons: {
       // AI Gateway billing state (selected account + cached balance) for the optional top-up flow;
