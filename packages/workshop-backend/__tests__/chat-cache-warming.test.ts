@@ -6,10 +6,13 @@ import type { AiChatMetadata } from "@gadgets/workshop-shared/api";
 import type { CachedRequest } from "../src/ai-models.js";
 import { ChatCacheWarmer } from "../src/chat-cache-warming.js";
 import type { OverseerDurableObject } from "../src/overseer.js";
+import type { UserDurableObject } from "../src/user.js";
+import type { PendingGatewayCost } from "../src/storage-schema/overseer-storage.js";
 
 declare module "cloudflare:workers" {
   interface ProvidedEnv {
     TEST_OVERSEER: DurableObjectNamespace<OverseerDurableObject>;
+    TEST_USER: DurableObjectNamespace<UserDurableObject>;
   }
 }
 
@@ -274,9 +277,16 @@ describe("ChatCacheWarmer", () => {
 // The OverseerImpl members this test drives; the class itself is private to overseer.ts.
 interface OverseerInternals {
   cacheWarmer: ChatCacheWarmer;
+  ownerId: string | undefined;
   storage: {
+    ownerId: { put(id: string): void };
     chatMeta: { get(id: number): AiChatMetadata | undefined, put(meta: AiChatMetadata): void };
     totalCost: { get(): number };
+    spendCharges: { list(): Iterable<{seq: number; usd: number}> };
+    pendingGatewayCosts: {
+      list(): Iterable<PendingGatewayCost>;
+      put(record: PendingGatewayCost): void;
+    };
   };
 }
 
@@ -304,6 +314,88 @@ describe("a workspace's warm pings", () => {
       expect(impl.storage.chatMeta.get(CHAT)).toMatchObject(
           { totalCost: 0.5, lastActive: new Date(0) });
       expect(impl.storage.totalCost.get() - workspaceCost).toBe(0.5);
+    });
+  });
+
+  // A ping's cost is also a charge on the owner's spending allowance, and now reaches the
+  // owner's account through a journal the alarm drains, not the fire-and-forget call it used
+  // to be: the account's dollars stay the sum of what its workspaces show.
+  it("delivers each ping's cost to the owner's account through the spend-charge journal",
+      async () => {
+    const userName = `spend-owner-${crypto.randomUUID()}`;
+    const userId = env.TEST_USER.idFromName(userName).toString();
+    const spentBefore = await env.TEST_USER.getByName(userName)
+        .getModelEntitlementUsage().then(usage => usage.spentUsd);
+
+    await runInDurableObject(
+        env.TEST_OVERSEER.getByName(`spend-journal-${crypto.randomUUID()}`),
+        async (instance: OverseerDurableObject) => {
+      let impl = (instance as unknown as { impl: OverseerInternals }).impl;
+      impl.ownerId = userId;
+      impl.storage.ownerId.put(userId);
+      impl.storage.chatMeta.put(
+          { id: CHAT, title: "Chat", started: new Date(0), lastActive: new Date(0) });
+      let workspaceCost = impl.storage.totalCost.get();
+
+      impl.cacheWarmer.view(CHAT);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        impl.cacheWarmer.start(CHAT, request(async () => usage(100_000, 0, 0.25)).cached, MODEL);
+        await vi.advanceTimersByTimeAsync(2 * FIRST_PING);
+      } finally {
+        vi.useRealTimers();
+      }
+      // Whatever the eager delivery finished, the alarm's pass completes: as it would after a
+      // restart, when nothing but the journal and the alarm remain.
+      await instance.alarm();
+
+      expect(impl.storage.chatMeta.get(CHAT)).toMatchObject({ totalCost: 0.5 });
+      expect(impl.storage.totalCost.get() - workspaceCost).toBe(0.5);
+      expect([...impl.storage.spendCharges.list()]).toEqual([]);
+    });
+    expect((await env.TEST_USER.getByName(userName).getModelEntitlementUsage()).spentUsd)
+        .toBe(spentBefore + 0.5);
+  });
+
+  // The log id is journaled before its cost is read, so a cost whose log has not answered is
+  // held rather than lost, and the estimate recorded beside it is booked only once the log's
+  // attempts run out.
+  it("keeps an unanswered gateway log's cost, then books its estimate", async () => {
+    await runInDurableObject(
+        env.TEST_OVERSEER.getByName(`gateway-cost-${crypto.randomUUID()}`),
+        async (instance: OverseerDurableObject) => {
+      let impl = (instance as unknown as { impl: OverseerInternals }).impl;
+      impl.storage.chatMeta.put(
+          { id: CHAT, title: "Chat", started: new Date(0), lastActive: new Date(0) });
+      let workspaceCost = impl.storage.totalCost.get();
+
+      impl.cacheWarmer.view(CHAT);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        impl.cacheWarmer.start(CHAT, request(undefined, {
+          resend: async () => ({
+            usage: usage(100_000, 0, 0.25),
+            aiGatewayLogId: "log-1",
+            aiGatewayLogRoute: { gateway: "gw" },
+          }),
+        }).cached, MODEL);
+        await vi.advanceTimersByTimeAsync(FIRST_PING);
+      } finally {
+        vi.useRealTimers();
+      }
+
+      // There is no gateway binding in this worker, so the read failed and backed off: the cost
+      // is held under its log id and has reached neither the chat nor the workspace.
+      let [record] = [...impl.storage.pendingGatewayCosts.list()];
+      expect(record).toMatchObject({ logId: "log-1", attempts: 1, estimatedCost: 0.25 });
+      expect(impl.storage.chatMeta.get(CHAT)?.totalCost).toBeUndefined();
+
+      // With the attempts run out, the alarm books the estimate and retires the record.
+      impl.storage.pendingGatewayCosts.put({ ...record, attempts: 99, notBefore: 0 });
+      await instance.alarm();
+      expect(impl.storage.chatMeta.get(CHAT)).toMatchObject({ totalCost: 0.25 });
+      expect(impl.storage.totalCost.get() - workspaceCost).toBe(0.25);
+      expect([...impl.storage.pendingGatewayCosts.list()]).toEqual([]);
     });
   });
 });

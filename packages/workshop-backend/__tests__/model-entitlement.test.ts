@@ -352,6 +352,45 @@ describe("the spending allowance", () => {
   });
 });
 
+describe("the spend-charge watermark", () => {
+  // The Overseer journals each cost against the owner's allowance and delivers it until this
+  // Durable Object acknowledges it; the ack can be lost, so the same charge can arrive twice.
+  it("applies each charge once, whatever delivery repeats", async () => {
+    const stub = env.TEST_USER.getByName(`entitlement-watermark-${crypto.randomUUID()}`);
+    await inEntitled(stub, async user => {
+      user.applyModelSpendCharge("workspace", "epoch", 1, 0.4);
+      // The ack was lost, so the journal delivered the same charge again.
+      user.applyModelSpendCharge("workspace", "epoch", 1, 0.4);
+      user.applyModelSpendCharge("workspace", "epoch", 2, 0.6);
+      // Delivery is in sequence order, but a replay of the first arriving late is still a replay.
+      user.applyModelSpendCharge("workspace", "epoch", 1, 0.4);
+      expect(user.getModelEntitlementUsage()).toMatchObject({ spentUsd: 1 });
+    });
+  });
+
+  it("resets for a workspace reinitialised under a new journal epoch", async () => {
+    const stub = env.TEST_USER.getByName(`entitlement-reepoch-${crypto.randomUUID()}`);
+    await inEntitled(stub, async user => {
+      user.applyModelSpendCharge("workspace", "old-epoch", 7, 1);
+      // The workspace's storage was wiped, so its journal's sequence starts over.
+      user.applyModelSpendCharge("workspace", "new-epoch", 1, 0.25);
+      expect(user.getModelEntitlementUsage()).toMatchObject({ spentUsd: 1.25 });
+    });
+  });
+
+  it("ignores a charge that is not money, without taking it as applied", async () => {
+    const stub = env.TEST_USER.getByName(`entitlement-nonsense-${crypto.randomUUID()}`);
+    await inEntitled(stub, async user => {
+      user.applyModelSpendCharge("workspace", "epoch", 1, -1);
+      user.applyModelSpendCharge("workspace", "epoch", 1, Number.NaN);
+      expect(user.getModelEntitlementUsage()).toMatchObject({ spentUsd: 0 });
+      // The watermark never moved, so the real charge under the same sequence still applies.
+      user.applyModelSpendCharge("workspace", "epoch", 1, 0.5);
+      expect(user.getModelEntitlementUsage()).toMatchObject({ spentUsd: 0.5 });
+    });
+  });
+});
+
 describe("token totals", () => {
   it("counts each request's tokens, and ignores figures that are not counts", async () => {
     const stub = env.TEST_USER.getByName(`entitlement-tokens-${crypto.randomUUID()}`);
