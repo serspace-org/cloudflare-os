@@ -3822,6 +3822,10 @@ function ChatInterface({
       // The turn-flush "changes" message covers every row a successful edit appended, and an
       // error message ends the step -- either way this step's previews are over (ordinarily
       // each previewed edit's own row already resolved it; see WorkpieceCodeInterface).
+      // PREPROCESS-LOGGING (durable render): a display-only "preprocessLog" row arrives here
+      // with every other durable message; render it (an inline trace card, the pi extension's
+      // registerEntryRenderer equivalent) wherever the "slashCommand"/"error" rows render, and
+      // leave this provisional-state block untouched since the row carries none.
       if (msg.type === "changes" || msg.type === "error") {
         resetEditPreviews(msg.chatId);
       }
@@ -3854,6 +3858,11 @@ function ChatInterface({
       forceUpdate();
     }
 
+    // PREPROCESS-LOGGING (transient render): a new AiChatStreamEvent "preprocessLog" variant
+    // would be handled in this switch -- set provisional state (e.g. append to a trace array on
+    // the chat's provisional state) and forceUpdate, mirroring how "compacting" sets a flag.
+    // It is auto-discarded with the rest of the provisional state when the turn's durable rows
+    // land or activeAgent clears.
     stream(chatId: number, event: AiChatStreamEvent) {
       let provisional = provisionalRef.current.get(chatId);
 

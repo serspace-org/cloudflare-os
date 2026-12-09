@@ -7548,6 +7548,17 @@ export type AiChatMessageBody = {
   resources: AlwaysAvailableResource[];
 } | {
   /**
+   * PREPROCESS-LOGGING (durable session-log row): a display-only variant such as
+   * `{type: "preprocessLog", stage, detail}` would be added here, mirroring pi's
+   * preprocess-input extension (`~pi/extensions/preprocess-input/index.ts` in the Exoself
+   * checkout): an inline trace that persists in the chat log and is rendered by the client
+   * but never enters model context. Two things keep it out of the prompt: (1) the replay switch
+   * in workshop-backend/src/agent.ts must skip it (the "error" case there is the template),
+   * and (2) any model-facing snapshot must never be derived from it. The client render goes in
+   * ChatInterface.tsx's message handling (see the "slashCommand"/"error" cases). Emitted via
+   * OverseerImpl.addChatMessages, like postAgentErrorMessage does for "error".
+   */
+  /**
    * Indicates that the agent run ended with an error (e.g. LLM API failure, server
    * restart). This is displayed to the user with a "retry" button, but is NOT included in the
    * chat log sent to the LLM so the agent does not react to it.
@@ -8428,6 +8439,15 @@ export type AiChatStreamEvent = {
   toolCallId: string;
   delta: string;
 };
+// PREPROCESS-LOGGING (transient stream event): a variant such as
+// `{type: "preprocessLog", stage, detail}` would be added here for during-the-turn traces
+// (the pi extension's "input"/"agentStart" equivalents, or a Clairic/Clef-style preprocess
+// that runs before the first model request). Emitted from the agent loop via
+// AgentHooks.emitChatStreamEvent; the client renders it in ChatInterface.tsx's stream()
+// switch and discards it when the durable rows land or activeAgent clears, exactly like the
+// other provisional events above. Unlike the durable AiChatMessageBody variant, this one
+// leaves no trace in storage -- it survives reconnects only via the generation/replay rules
+// in AiChatSubscriber.streamGeneration.
 
 /** Interface implemented by the client to receive action-log upserts. */
 export interface ActionsSubscriber {

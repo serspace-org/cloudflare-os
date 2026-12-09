@@ -9931,6 +9931,13 @@ class OverseerImpl implements AgentHooks {
   // message. A result without a message suppresses only the generated message, not the invocation.
   // `chatId` is the existing chat the command runs in, to which its reads are attributed; a new
   // chat's first command runs before the chat exists, so its reads go to the workspace context.
+  // PREPROCESS-LOGGING ("input" stage equivalent): this is the raw-text boundary, before
+  // slash-command/skill expansion -- the pi extension's `input` event. `message` is what the user
+  // submitted; `prepared.message` (or a slash command's expansion) is what becomes the durable
+  // user row via #commitPreparedChatMessage and then the agent turn's prompt. A trace here would
+  // log both, e.g. by emitting a preprocessLog stream event via the chat's LiveChatContext or by
+  // appending a display-only row next to the generated message. Every entry path funnels through
+  // here: newChat, postChatMessage's steers, and spawned-agent callbacks.
   async #prepareChatMessage(
       message: string | SlashCommandRequest,
       hasAttachments: boolean, chatId?: number): Promise<PreparedChatMessage> {
@@ -10846,6 +10853,13 @@ class OverseerImpl implements AgentHooks {
 
           // A failed turn logged its unread steers before its error (see postAgentErrorMessage),
           // so it starts no follow-up, which would likely fail the same way.
+          // PREPROCESS-LOGGING ("settled" stage equivalent): the pi extension's agent_settled --
+          // the turn is fully done (all steps persisted, error rows posted, activeAgent cleared)
+          // and this call may start the next one from a queued steer, exactly like agent_settled
+          // being the final idle signal after retries and queued follow-ups. The outcome variant is
+          // the turnLogger.debug("agent run finished", {outcome}) calls above (ok/stopped/error/
+          // storage_full/usage_limit); a durable settled-trace row would be posted here, after
+          // postAgentErrorMessage, so it stays the chat's last message.
           this.#finishAgentTurn(chatId, {aiModel, initiator, initiatorUserId});
         }
       }

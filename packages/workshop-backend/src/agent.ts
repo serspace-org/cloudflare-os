@@ -3302,6 +3302,11 @@ async function runAgentPass(
         // No need to tell the agent about this.
         break;
 
+      // PREPROCESS-LOGGING: a display-only "preprocessLog" row (see AiChatMessageBody in
+      // workshop-shared) would be skipped here the same way, so it never enters model context.
+      // This switch is exhaustive (msg satisfies never below), so adding the variant without a
+      // case here is a compile error -- add the case alongside these.
+
       default:
         msg satisfies never;
         break;
@@ -3502,6 +3507,11 @@ async function runAgentPass(
   };
 
   let emitStreamEvent = (event: AiChatStreamEvent) => {
+    // PREPROCESS-LOGGING: this is the pass's single transient-event chokepoint -- the equivalent
+    // of the pi extension's appendEntry rendered inline. A preprocess trace emitted here (e.g.
+    // {type: "preprocessLog", stage, detail}, a new AiChatStreamEvent variant) reaches the
+    // client live during the turn, is never persisted, and is discarded client-side once the
+    // durable rows land or the chat's activeAgent clears.
     hooks.emitChatStreamEvent(chatId, event);
   };
   let codePreviewManager = new CodePreviewManager(
@@ -4761,6 +4771,14 @@ async function runAgentPass(
   };
 
   // Every request of this pass leads with the system prompt and the tools.
+  // PREPROCESS-LOGGING ("before_agent_start" equivalent): at this point the pass has the
+  // complete first model request -- systemPromptSlots, modelMessages replayed from the chat log
+  // above, and the tool list -- but nothing has been sent yet. This is where a Clairic/Clef-style
+  // preprocess (classify the prompt, extract task/paths/files-touched, pick a lane) would run,
+  // and where its trace would be emitted via emitStreamEvent above / persisted as a display-only
+  // row via hooks.commitAgentStep's message path. The pi extension's order is mirrored: input
+  // arrives in OverseerImpl.#prepareChatMessage (raw, pre-slash-expansion) and the turn settles
+  // in OverseerImpl's #runAgentTurnWithContext finally block.
   let leadingSystemMessage: SystemMessage = {
     ...systemMessage, toolsAdded: toolList.map(toToolDeclaration),
   };
