@@ -20,6 +20,11 @@ declare global {
       // any other value is a deployment. A local instance lifts the limit on what `cf-os api` may do
       // (see the /api route in server.ts).
       WORKSHOP_ENVIRONMENT?: "development" | "test";
+      // Whether the chat's display-only "preprocessLog" rows are posted (see
+      // OverseerImpl.postPreprocessLog): "on" posts them anywhere, "off" nowhere, and unset or
+      // blank follows WORKSHOP_ENVIRONMENT (a local instance posts them, a deployment does not).
+      // Any other value fails off (see preprocessLogEnabled in feature-flags.ts).
+      WORKSHOP_PREPROCESS_LOG?: string;
       // The bounds on admin access to workspaces and to users' accounts (see admin-access.ts, and
       // docs/admin-access.md, which also says where each kind of deployment sets them). Admins
       // choose an access level and an audit retention within them in the admin panel. They are

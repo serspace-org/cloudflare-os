@@ -7,6 +7,20 @@ import {
 } from "@gadgets/workshop-shared/feature-flags";
 import { createWorkshopLogger } from "./observability";
 
+/** Whether WORKSHOP_PREPROCESS_LOG posts the chat's display-only "preprocessLog" rows (see
+ * OverseerImpl.postPreprocessLog): "on" posts them anywhere, "off" nowhere, and unset or blank
+ * follows WORKSHOP_ENVIRONMENT ("development" or "test" — a local instance — posts them, a
+ * deployment does not). Any other value is off. A diagnostic surface, not a security bound, so
+ * unlike adminWorkspaceWritesEnabled() it logs nothing when misconfigured: the rows are noise
+ * worth turning off, never worth an error. */
+export function preprocessLogEnabled(env: Cloudflare.Env): boolean {
+  let raw = env.WORKSHOP_PREPROCESS_LOG;
+  let value = typeof raw === "string" ? raw.trim().toLowerCase() : undefined;
+  if (value === "on") return true;
+  if (value !== undefined && value !== "") return false;
+  return env.WORKSHOP_ENVIRONMENT === "development" || env.WORKSHOP_ENVIRONMENT === "test";
+}
+
 const logger = createWorkshopLogger("workshop.feature-flags");
 
 type FeatureFlagEnv = {

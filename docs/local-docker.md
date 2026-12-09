@@ -47,7 +47,11 @@ validation on the target architecture.
 
 `CFOS_DEV_IP` and `CFOS_DEV_PERSIST_TO` configure the existing development launcher for the
 container's listening interface and mounted state directory. Their absence preserves ordinary
-`pnpm dev-server` behavior.
+`pnpm dev-server` behavior. The container's Workshop runs as a local instance
+(`WORKSHOP_ENVIRONMENT` is `development`), so the chat's display-only preprocess log rows are
+posted by default; set `WORKSHOP_PREPROCESS_LOG=off` in the service's `environment:` to silence
+them (deployments never set the var, so it is off there — see `preprocessLogEnabled` in
+`packages/workshop-backend/src/feature-flags.ts`).
 
 The Cloudflare deployment continues to use the existing Worker configs and release pipeline.
 Docker is an opt-in local alternative; these commands do not update an existing Cloudflare

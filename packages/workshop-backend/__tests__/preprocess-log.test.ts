@@ -90,4 +90,42 @@ describe("preprocess log rows", () => {
       expect(rows.filter(m => m.type === "preprocessLog")).toEqual([]);
       expect(rows.map(m => m.type)).toEqual(["message", "message"]);
     }));
+
+  it("posts no rows when WORKSHOP_PREPROCESS_LOG is off, and a deployment never sets it", () =>
+    runInDurableObject(env.TEST_OVERSEER.getByName(crypto.randomUUID()), async instance => {
+      const impl = instance.impl;
+      impl.env = { ...impl.env, WORKSHOP_PREPROCESS_LOG: "off" };
+      const requests = answerDone();
+      const chatId = await impl.newChat(env.TEST_USER.getByName(crypto.randomUUID()),
+          {profile: USER, aiModel: MODEL}, "Hello", "auto");
+      await impl.waitForAllAgentsToComplete();
+      expect(requests()).toBe(1);
+
+      const rows: AiChatMessage[] = [...impl.storage.chats.list()].filter(m => m.chatId === chatId);
+      expect(rows.filter(m => m.type === "preprocessLog")).toEqual([]);
+      expect(rows.map(m => m.type)).toEqual(["message", "message"]);
+      vi.restoreAllMocks();
+    }));
+
+  it("follows WORKSHOP_ENVIRONMENT when the var is unset: a local instance traces, a deployment does not", () =>
+    runInDurableObject(env.TEST_OVERSEER.getByName(crypto.randomUUID()), async instance => {
+      const impl = instance.impl;
+      // The pool sets no WORKSHOP_ENVIRONMENT (see vitest.config.ts), so an unset var is a
+      // deployment's: no rows.
+      impl.env = { ...impl.env, WORKSHOP_PREPROCESS_LOG: undefined };
+      let chatId = await impl.newChat(env.TEST_USER.getByName(crypto.randomUUID()),
+          {profile: USER, aiModel: MODEL}, "Hello", "auto");
+      await impl.waitForAllAgentsToComplete();
+      expect([...impl.storage.chats.list()].filter(m => m.chatId === chatId && m.type === "preprocessLog"))
+          .toEqual([]);
+
+      // The integration harness's WORKSHOP_ENVIRONMENT "test" without the var: the rows are on.
+      impl.env = { ...impl.env, WORKSHOP_ENVIRONMENT: "test" };
+      chatId = await impl.newChat(env.TEST_USER.getByName(crypto.randomUUID()),
+          {profile: USER, aiModel: MODEL}, "Hello again", "auto");
+      await impl.waitForAllAgentsToComplete();
+      expect([...impl.storage.chats.list()].filter(m => m.chatId === chatId && m.type === "preprocessLog")
+          .map(t => t.stage)).toEqual(["input", "agentStart", "settled"]);
+      vi.restoreAllMocks();
+    }));
 });

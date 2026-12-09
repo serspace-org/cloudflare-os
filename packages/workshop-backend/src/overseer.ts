@@ -102,6 +102,7 @@ import {
   type AdminWorkspaceViewTerms,
 } from "./admin-access";
 import { adminViewCall } from "./admin-view";
+import { preprocessLogEnabled } from "./feature-flags";
 import type { AdminAuditDurableObject } from "./admin-audit";
 import {
   isAdminGrantLive, isAdminGrantPrunable, isLiveAccountGrant, newAdminGrant,
@@ -12318,9 +12319,12 @@ class OverseerImpl implements AgentHooks {
   // AgentHooks.postPreprocessLog: posts a display-only "preprocessLog" row (see
   // AiChatMessageBody). Direct storage put, like postAgentErrorMessage, so the row lands even
   // mid-turn and reaches subscribers through the chats collection's watchers. Never model
-  // input (agent.ts's replay skips it) and never countable or participation.
+  // input (agent.ts's replay skips it) and never countable or participation. Gated behind
+  // WORKSHOP_PREPROCESS_LOG (preprocessLogEnabled): every row this Overseer posts — input,
+  // agentStart and settled — routes through here, so the gate is this one method.
   postPreprocessLog(chatId: number, author: AiChatAuthorInfo,
       stage: "input" | "agentStart" | "settled", detail: string): void {
+    if (!preprocessLogEnabled(this.env)) return;
     if (!this.storage.chatMeta.get(chatId)) {
       // Chat thread deleted?
       return;
