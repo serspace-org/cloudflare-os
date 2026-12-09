@@ -62,3 +62,6 @@ wrangler.dev.jsonc
 
 # Local Vite env overrides (dev auto-login etc.).
 .env.local
+
+# Opt-in marker for the DigitalOcean doctl context (.envrc). Local only.
+.digital-ocean
