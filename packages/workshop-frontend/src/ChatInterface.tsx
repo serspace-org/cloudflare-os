@@ -1742,6 +1742,14 @@ type ChatDisplayEntry =
       sequence: number;
     }
   | {
+      // A display-only preprocess trace row (AiChatMessageBody's "preprocessLog"): the
+      // committed prompt, the request the agent is about to send, and how the turn ended.
+      // Rendered inline like the "error" and "useGadget" rows; never part of model context.
+      type: "preprocessLog";
+      key: string;
+      message: Extract<AiChatMessage, { type: "preprocessLog" }>;
+    }
+  | {
       type: "message";
       key: string;
       message: AiChatMessage;
@@ -2105,6 +2113,16 @@ export function buildChatDisplayEntries(
           message: msg,
         });
       }
+      i++;
+      continue;
+    }
+
+    if (msg.type === "preprocessLog") {
+      result.push({
+        type: "preprocessLog",
+        key: `preprocess-${msg.chatId}-${msg.sequence}`,
+        message: msg,
+      });
       i++;
       continue;
     }
@@ -3822,6 +3840,7 @@ function ChatInterface({
       // The turn-flush "changes" message covers every row a successful edit appended, and an
       // error message ends the step -- either way this step's previews are over (ordinarily
       // each previewed edit's own row already resolved it; see WorkpieceCodeInterface).
+      // A "preprocessLog" row carries no provisional state; it needs nothing here.
       if (msg.type === "changes" || msg.type === "error") {
         resetEditPreviews(msg.chatId);
       }
@@ -3854,6 +3873,11 @@ function ChatInterface({
       forceUpdate();
     }
 
+    // PREPROCESS-LOGGING (transient render, not implemented): a live-only AiChatStreamEvent
+    // "preprocessLog" variant would be handled in this switch -- set provisional state (e.g.
+    // append to a trace array on the chat's provisional state) and forceUpdate, mirroring how
+    // "compacting" sets a flag. The durable rows above render in buildChatDisplayEntries
+    // instead; this path remains the alternative for per-request traces that leave no storage.
     stream(chatId: number, event: AiChatStreamEvent) {
       let provisional = provisionalRef.current.get(chatId);
 
@@ -6449,6 +6473,30 @@ function ChatInterface({
                                 reviewed={entry.agentFollowed || isAgentActive}
                               />
                             ))}
+                          </div>
+                        );
+                      }
+
+                      // A display-only preprocess trace: the committed prompt, the request the
+                      // agent is about to send, and how the turn ended (see the "preprocessLog"
+                      // AiChatMessageBody variant). Never part of model context.
+                      if (entry.type === "preprocessLog") {
+                        const msg = entry.message;
+                        return (
+                          <div key={entry.key} className={`${entryTopClass} max-w-[860px] px-1.5 py-1 text-[13px] leading-5 text-kumo-inactive`}>
+                            <Tooltip
+                              content={`Preprocess trace at ${formatFullTimestamp(msg.timestamp)}`}
+                              asChild
+                            >
+                              <span className="inline-flex items-center gap-3">
+                                <span
+                                  className="inline-flex h-5 w-5 flex-shrink-0 items-center justify-center font-mono text-[10px] uppercase" aria-hidden="true"
+                                >
+                                  {msg.stage.slice(0, 5)}
+                                </span>
+                                <span className="font-mono text-[12px]">{msg.detail}</span>
+                              </span>
+                            </Tooltip>
                           </div>
                         );
                       }

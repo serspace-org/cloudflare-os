@@ -237,6 +237,12 @@ type AgentPassOutcome =
 type AgentProgress = {
   executionId: string;
   barrierSequence: number;
+  /**
+   * Whether this execution already posted its "agentStart" preprocess trace. Survives the
+   * passes of one runAgent call (provider retries, compaction reloads) so the trace is logged
+   * once per turn, not per pass.
+   */
+  agentStartLogged?: boolean;
 };
 
 /**
@@ -640,6 +646,14 @@ export interface AgentHooks {
   consumeCapturedActions(chatId: number)
       : {actions: number[], accessedGadget: boolean, awaitDecision: boolean} | undefined;
   emitChatStreamEvent(chatId: number, event: AiChatStreamEvent): void;
+
+  /**
+   * Posts a display-only "preprocessLog" row to the chat (see AiChatMessageBody): a
+   * session-lifecycle trace that renders inline but never enters model context. The agent loop
+   * calls this once per execution, right before its first model request.
+   */
+  postPreprocessLog(chatId: number, author: AiChatAuthorInfo,
+      stage: "input" | "agentStart" | "settled", detail: string): void;
 
   /**
    * Fetch the model-facing snapshot persisted for an agent step's "message" record, if any (see
@@ -3302,6 +3316,11 @@ async function runAgentPass(
         // No need to tell the agent about this.
         break;
 
+      // A display-only preprocess trace (see AiChatMessageBody): the input/agentStart/settled
+      // rows the overseer posts around the turn. Never model input.
+      case "preprocessLog":
+        break;
+
       default:
         msg satisfies never;
         break;
@@ -3502,6 +3521,11 @@ async function runAgentPass(
   };
 
   let emitStreamEvent = (event: AiChatStreamEvent) => {
+    // PREPROCESS-LOGGING: this is the pass's single transient-event chokepoint -- the equivalent
+    // of the pi extension's appendEntry rendered inline. A preprocess trace emitted here (e.g.
+    // {type: "preprocessLog", stage, detail}, a new AiChatStreamEvent variant) reaches the
+    // client live during the turn, is never persisted, and is discarded client-side once the
+    // durable rows land or the chat's activeAgent clears.
     hooks.emitChatStreamEvent(chatId, event);
   };
   let codePreviewManager = new CodePreviewManager(
@@ -4761,6 +4785,17 @@ async function runAgentPass(
   };
 
   // Every request of this pass leads with the system prompt and the tools.
+  // The turn's "agentStart" preprocess trace, posted once per execution (retries and
+  // compaction reloads reuse the same AgentProgress, so the flag holds across passes). This is
+  // the pi extension's before_agent_start equivalent: the history is replayed, the tools are
+  // defined, and nothing has been sent yet. The "input" row is posted where the prompt is
+  // committed (OverseerImpl.#commitPreparedChatMessage) and the "settled" row where the turn
+  // ends (OverseerImpl.#runAgentTurnWithContext's finally).
+  if (!progress.agentStartLogged) {
+    progress.agentStartLogged = true;
+    hooks.postPreprocessLog(chatId, author, "agentStart",
+        `model ${handle.model.id}: ${modelMessages.length} history messages, ${toolList.length} tools`);
+  }
   let leadingSystemMessage: SystemMessage = {
     ...systemMessage, toolsAdded: toolList.map(toToolDeclaration),
   };

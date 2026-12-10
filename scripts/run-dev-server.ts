@@ -638,6 +638,11 @@ for (const gk of gatekeepers) {
     // Gated registration: `DENY_NEW_ACCOUNT_MODELS=on pnpm dev-server` creates new non-admin
     // accounts with no model access until the dev admin assigns them a policy.
     "DENY_NEW_ACCOUNT_MODELS",
+    // The chat's display-only preprocess log rows, for debugging agent turns locally:
+    // `WORKSHOP_PREPROCESS_LOG=off pnpm dev-server` silences them (they are on by default
+    // under WORKSHOP_ENVIRONMENT "development"). Deployments never set the var, so it
+    // defaults off there.
+    "WORKSHOP_PREPROCESS_LOG",
   ];
   // OAuth app credentials (GOOGLE_/GITHUB_/CLOUDFLARE_OAUTH_*) are NOT passed to the backend anymore;
   // they are injected into the gatekeeper Workers (see SHARED_GATEKEEPER_CREDS below).

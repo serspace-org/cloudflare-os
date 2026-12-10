@@ -89,6 +89,10 @@ export default defineConfig({
         // @gadgets/scripts/property-runs) through `nodejs_compat`, which copies string bindings there.
         bindings: {
           PUBLIC_BASE_URL: 'https://workshop.example/',
+          // The pool sets no WORKSHOP_ENVIRONMENT, so the preprocess log rows' default is off
+          // (a deployment's); the preprocess-log suites turn them on, as the integration
+          // harness's WORKSHOP_ENVIRONMENT "test" does for it.
+          WORKSHOP_PREPROCESS_LOG: 'on',
           // The deployment admin of the admin-view suites.
           ADMINS: ['deployment-admin@example.test'],
           ...process.env.FAST_CHECK_SEED ? { FAST_CHECK_SEED: process.env.FAST_CHECK_SEED } : {},
