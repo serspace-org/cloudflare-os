@@ -42,7 +42,7 @@ import { adminSettingChange, type AdminSettingActor, type AdminViewTerms } from 
 import { openAdminUserView } from "./admin-user-view.js";
 import { UserSubscriptions } from "./user-subscriptions.js";
 import { ModelEntitlementError, denyNewAccountModels, sanitizeModelEntitlement } from "./model-entitlement.js";
-import { isDeploymentAdmin } from "./auth/config.js";
+import { isAdminOnlyGatekeeper, isDeploymentAdmin } from "./auth/config.js";
 
 const logger = createWorkshopLogger("workshop.user");
 
@@ -2657,10 +2657,14 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     let disabledGatekeeperSet = new Set(config.disabledGatekeepers);
 
     let promises: Promise<GatekeeperVendorInfo | null>[] = [];
+    const userIsAdmin = isDeploymentAdmin(this.env, this.storage.profile.get().id);
 
     for (let [id, vendor] of this.vendors) {
       if (disabledGatekeeperSet.has(id)) {
         continue;  // Whole gatekeeper disabled by admin.
+      }
+      if (isAdminOnlyGatekeeper(this.env, id) && !userIsAdmin) {
+        continue;  // Admin-only gatekeeper (e.g. the agent runtime), hidden from non-admins.
       }
       promises.push((async () => {
         if (filter && !(await checkGatekeeperVendorFilter(vendor, id, filter))) {
@@ -2709,6 +2713,10 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     let vendor = this.vendors.get(vendorId);
     if (!vendor) {
       throw new Error("No such service: " + vendorId);
+    }
+    if (isAdminOnlyGatekeeper(this.env, vendorId) &&
+        !isDeploymentAdmin(this.env, this.storage.profile.get().id)) {
+      throw new Error(`The "${vendorId}" gatekeeper is only available to deployment admins.`);
     }
     if ((await readAdminConfig(this.env)).disabledGatekeepers.includes(vendorId.toLowerCase())) {
       throw new Error(`The "${vendorId}" gatekeeper is disabled on this deployment.`);
@@ -2792,8 +2800,10 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
    */
   async listAddableGatekeepers(): Promise<GatekeeperVendorInfo[]> {
     let config = await readAdminConfig(this.env);
+    let userIsAdmin = isDeploymentAdmin(this.env, this.storage.profile.get().id);
     return (await this.#ambientVendors())
         .filter(({vendorId}) =>
+            (userIsAdmin || !isAdminOnlyGatekeeper(this.env, vendorId)) &&
             ambientGatekeeperMode(config, vendorId) === "optional" && !this.#hasAccountForVendor(vendorId))
         // Same shape as listGatekeeperVendors; ambient gatekeepers expose no resources.
         .map(({vendorId, description}) => ({id: vendorId, description, supportedResources: []}));
@@ -2820,6 +2830,11 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   async #provisionAmbientAccount(vendorId: string): Promise<void> {
     let vendor = this.vendors.get(vendorId);
     if (!vendor) throw new Error("No such service: " + vendorId);
+
+    if (isAdminOnlyGatekeeper(this.env, vendorId) &&
+        !isDeploymentAdmin(this.env, this.storage.profile.get().id)) {
+      throw new Error(`The "${vendorId}" gatekeeper is only available to deployment admins.`);
+    }
 
     if (ambientGatekeeperMode(await readAdminConfig(this.env), vendorId) === "disabled") {
       throw new Error(`The "${vendorId}" gatekeeper is disabled on this deployment.`);
@@ -2877,8 +2892,11 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     }
 
     let config = await readAdminConfig(this.env);
+    let userIsAdmin = isDeploymentAdmin(this.env, this.storage.profile.get().id);
     for (let {vendorId, vendor} of await this.#ambientVendors()) {
       if (provisioned.has(vendorId)) continue;
+      // An admin-only gatekeeper is never forced onto a non-admin, whatever its ambient mode.
+      if (!userIsAdmin && isAdminOnlyGatekeeper(this.env, vendorId)) continue;
       // Only "enabled" (forced) vendors are auto-provisioned for everyone. "optional" vendors are
       // added on demand by the user (provisionAmbientAccount); "disabled" ones never.
       if (!shouldAutoProvisionAccount(config, vendorId)) continue;
@@ -3707,6 +3725,12 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   async #assertResourceEnabled(vendorId: string, resource: SupportedResource) {
     let config = await readAdminConfig(this.env);
     let normalized = vendorId.toLowerCase();
+    // An admin-only gatekeeper is blocked here too: an account connected before the gatekeeper
+    // became admin-only (or by any missed path) must not keep minting usable capabilities.
+    if (isAdminOnlyGatekeeper(this.env, normalized) &&
+        !isDeploymentAdmin(this.env, this.storage.profile.get().id)) {
+      throw new Error(`The "${vendorId}" gatekeeper is only available to deployment admins.`);
+    }
     if (config.disabledGatekeepers.includes(normalized) ||
         ambientGatekeeperMode(config, normalized) === "disabled") {
       throw new Error(
