@@ -93,7 +93,7 @@ export const PendingChangeGroupRow = ({
             size={14}
             className="h-6 w-6 rounded-md"
           />
-          <span className={`min-w-[4rem] flex-1 truncate text-[12.5px] leading-[17px] tracking-[-0.15px] text-kumo-default ${flagged ? 'font-semibold' : 'font-medium'}`}>
+          <span className={`min-w-[3.5rem] flex-1 truncate text-[12.5px] leading-[17px] tracking-[-0.15px] text-kumo-default ${flagged ? 'font-semibold' : 'font-medium'}`}>
             {group.title}
           </span>
           {flagged && <Badge variant="warning" className="flex-shrink-0">Needs review</Badge>}
