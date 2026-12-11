@@ -62,6 +62,24 @@ export function sameDeploymentAdmin(a: string, b: string): boolean {
 const asciiLowerCase = (text: string) => text.replace(/[A-Z]/g, letter => letter.toLowerCase());
 
 /**
+ * The gatekeepers only deployment admins may see, connect or provision: the ADMIN_ONLY_GATEKEEPERS
+ * allowlist (comma-separated vendor ids, lowercased), like AUTH_GATEKEEPERS above. This is a
+ * security bound, so it lives in the environment beside ADMINS rather than in an admin setting,
+ * and when it is unset or blank it fails closed to the agent runtime ("agentshell"), the one
+ * gatekeeper that executes project code.
+ */
+export function getAdminOnlyGatekeepers(env: Cloudflare.Env): string[] {
+  const raw = (env as { ADMIN_ONLY_GATEKEEPERS?: string }).ADMIN_ONLY_GATEKEEPERS;
+  if (typeof raw !== "string" || raw.trim() === "") return ["agentshell"];
+  return raw.split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+}
+
+/** Whether gatekeeper `vendorId` is reserved to deployment admins. */
+export function isAdminOnlyGatekeeper(env: Cloudflare.Env, vendorId: string): boolean {
+  return getAdminOnlyGatekeepers(env).includes(vendorId.toLowerCase());
+}
+
+/**
  * Whether username/password login + signup is available. Enabled by default. An installation can
  * set DISABLE_PASSWORD_AUTH=true to be OAuth-only — but that only takes effect when at least one
  * auth gatekeeper is allowlisted, otherwise we'd lock everyone out, so password auth stays on.
