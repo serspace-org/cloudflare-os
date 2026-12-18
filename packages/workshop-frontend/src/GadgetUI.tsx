@@ -1,4 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
+import type { GadgetRecordEditor } from '@gadgets/workshop-shared/api'
+import type { GadgetRecordForm, GadgetRecordSaveReceipt, GadgetRecordTarget } from '@gadgets/workshop-shared/gatekeeper'
+import { GadgetRecordDialog, recordEditorTarget } from './features/gadget-record-editor/GadgetRecordDialog'
 import { Text, Loader, Banner } from '@cloudflare/kumo'
 import { Sparkle } from '@phosphor-icons/react'
 import { RpcStub, RpcTarget, newMessagePortRpcSession } from 'capnweb'
@@ -171,6 +174,8 @@ type HostEvents = {
   // Tells the gadget's author (and the agent, which sees the frame's console) why a call was
   // ignored.
   reportProblem(message: string): void
+  canSaveRecord(binding: string, target: GadgetRecordTarget): Promise<boolean>
+  editRecord(binding: string, target: GadgetRecordTarget): Promise<GadgetRecordSaveReceipt | null>
   openAgentChat(chatToken: string): Promise<void>
 }
 
@@ -206,6 +211,17 @@ class WorkshopGadgetHost extends RpcTarget implements GadgetHost {
       return
     }
     await this.#events.onNavigate(navigate as RpcStub<Navigate>)
+  }
+
+  async canSaveRecord(binding: unknown, target: unknown): Promise<boolean> {
+    const clean = recordEditorTarget(binding, target)
+    return clean ? this.#events.canSaveRecord(clean.binding, clean.target) : false
+  }
+
+  async editRecord(binding: unknown, target: unknown): Promise<GadgetRecordSaveReceipt | null> {
+    const clean = recordEditorTarget(binding, target)
+    if (!clean) return null
+    return this.#events.editRecord(clean.binding, clean.target)
   }
 
   async openAgentChat(chatToken: string): Promise<void> {
@@ -321,6 +337,8 @@ export type GadgetUIFocus = {
 export type GadgetUiSource = {
   getUiBundle(chatId?: number): PromiseLike<UiBundle | null>
   connectToGadget(chatId?: number): PromiseLike<RpcStub<any>>
+  canSaveRecord?(binding: string, target: GadgetRecordTarget): PromiseLike<boolean>
+  openRecordEditor?(binding: string, target: GadgetRecordTarget): PromiseLike<RpcStub<GadgetRecordEditor> | null>
 }
 
 interface GadgetUIProps {
@@ -376,6 +394,19 @@ function GadgetUISession({ gadget, height, reloadTrigger, refreshSignal, isVisib
   const handshakePendingRef = useRef<number | null>(null)
   const gadgetRef = useRef(gadget)
   gadgetRef.current = gadget
+  const recordView = useRef({ isVisible, renderMode })
+  recordView.current = { isVisible, renderMode }
+  const recordBusy = useRef(false)
+  const recordClose = useRef<() => void>(() => {})
+  const [recordDialog, setRecordDialog] = useState<{
+    form: GadgetRecordForm
+    save: (fields: Record<string, string | null>) => Promise<GadgetRecordSaveReceipt>
+    close: () => void
+  } | null>(null)
+  useEffect(() => {
+    if (!isVisible) recordClose.current()
+  }, [isVisible])
+  useEffect(() => () => recordClose.current(), [])
   // TODO: Remove `any` when Cap'n Web fixes cyclic type issues (RpcStub<any> triggers deep instantiation)
   const gadgetStubRef = useRef<any>(null)
   const pendingGadgetStubRef = useRef<{
@@ -477,6 +508,41 @@ function GadgetUISession({ gadget, height, reloadTrigger, refreshSignal, isVisib
       if (anchor !== undefined) await sendNavigate(frame, anchor)
     },
     reportProblem: reportFocusProblem,
+    canSaveRecord: async (binding, target) => {
+      if (sessionSignal.aborted || !recordView.current.isVisible || recordView.current.renderMode) return false
+      return (await gadgetRef.current.canSaveRecord?.(binding, target)) ?? false
+    },
+    editRecord: async (binding, target) => {
+      if (sessionSignal.aborted || !recordView.current.isVisible || recordView.current.renderMode || recordBusy.current) return null
+      // The frame can request an editor, never submit it. Refuse requests without user activation.
+      if (!navigator.userActivation?.isActive) return null
+      recordBusy.current = true
+      try {
+        using editor = await gadgetRef.current.openRecordEditor?.(binding, target)
+        if (!editor || sessionSignal.aborted) return null
+        const form = await editor.getForm()
+        if (sessionSignal.aborted || !recordView.current.isVisible) return null
+        return await new Promise<GadgetRecordSaveReceipt | null>(resolve => {
+          const close = (receipt: GadgetRecordSaveReceipt | null = null) => {
+            sessionSignal.removeEventListener('abort', cancel)
+            recordClose.current = () => {}
+            setRecordDialog(null)
+            resolve(receipt)
+          }
+          const cancel = () => close()
+          recordClose.current = cancel
+          sessionSignal.addEventListener('abort', cancel, { once: true })
+          setRecordDialog({ form, close: cancel, save: async fields => {
+            if (sessionSignal.aborted || !recordView.current.isVisible) throw new Error('The editor is closed.')
+            const receipt = await editor.save(fields)
+            if (recordClose.current === cancel) close(receipt)
+            return receipt
+          } })
+        })
+      } finally {
+        recordBusy.current = false
+      }
+    },
     openAgentChat: async chatToken => {
       await onOpenAgentChatRef.current?.(chatToken, sessionSignal)
     },
@@ -904,6 +970,7 @@ function GadgetUISession({ gadget, height, reloadTrigger, refreshSignal, isVisib
         sandbox="allow-scripts allow-pointer-lock allow-popups allow-popups-to-escape-sandbox"
         title="Gadget UI"
       />
+      {recordDialog && <GadgetRecordDialog {...recordDialog} />}
     </div>
   )
 }

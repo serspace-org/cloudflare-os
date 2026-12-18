@@ -26,7 +26,7 @@
 import { RpcCompatible, RpcStub, RpcTarget } from "capnweb";
 import { AccountDescription, ActionKind, ActionDescription, AgentCatalog, AvatarImage, GatekeeperUiFrame, GatekeeperUserSelection, ObservationDescription, ResourceDescription, ResourceConfiguratorFrame, SupportedResource, VendorDescription, HookDescription } from "./gatekeeper.js";
 import type { BytesRef, CodeChange } from "./code-change.js";
-import type { GitOid } from "./gatekeeper.js";
+import type { GadgetRecordForm, GadgetRecordSaveReceipt, GadgetRecordTarget, GitOid } from "./gatekeeper.js";
 import type { UiFeatureFlags } from "./feature-flags.js";
 import type { GadgetFocus, UiModule } from "./gadget-ui.js";
 
@@ -6015,6 +6015,12 @@ export type UiBundle = {
  * user was looking at. It can also ask the host to show the chat of an agent the gadget spawned.
  */
 export interface GadgetHost {
+  /** Returns a UI hint for an accepted connection. Returns false outside an authenticated editor. */
+  canSaveRecord?(binding: string, target: GadgetRecordTarget): Promise<boolean>;
+
+  /** Opens the single Workshop editor. Only its Save button can commit through the editor stub. */
+  editRecord?(binding: string, target: GadgetRecordTarget): Promise<GadgetRecordSaveReceipt | null>;
+
   /**
    * Reports the spot the user is focused on, replacing the previous report. Null means nothing
    * more specific than the gadget itself. Does nothing during an export.
@@ -6045,6 +6051,14 @@ export interface GadgetHost {
    * this workspace.
    */
   openAgentChat(chatToken: string): Promise<void>;
+}
+
+/** An editor tied to one authenticated user, binding and record. Held only by Workshop. */
+export interface GadgetRecordEditor extends RpcTarget {
+  /** The provider's trusted description of the available changes. */
+  getForm(): GadgetRecordForm;
+  /** Saves the edited values after a live check of the connection and provider permissions. */
+  save(fields: Record<string, string | null>): Promise<GadgetRecordSaveReceipt>;
 }
 
 /**
@@ -10121,6 +10135,12 @@ export type GadgetExportFormat = {
  * sharing, actions, blueprint listing) stay on Overseer; this covers the per-gadget surface.
  */
 export interface GadgetClient extends WorkpieceClient {
+  /** Checks whether the current signed-in user can save this target through an accepted binding. */
+  canSaveRecord(binding: string, target: GadgetRecordTarget): Promise<boolean>;
+
+  /** Opens an authenticated editor for an accepted binding. Never forward its stub to a Gadget. */
+  openRecordEditor(binding: string, target: GadgetRecordTarget): Promise<GadgetRecordEditor | null>;
+
   /**
    * Lists the Gadget's supported file export formats. If `chatId` is specified,
    * the formats are read from the code currently proposed in that chat.

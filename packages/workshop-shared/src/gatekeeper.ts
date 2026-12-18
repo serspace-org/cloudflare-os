@@ -287,6 +287,57 @@ export type AccountDescription = {
   providesUi?: { title: string; icon?: AvatarImage };
 }
 
+/** The provider-scoped record a Workshop user intends to create or edit. */
+export type GadgetRecordTarget = {
+  /** Collection identifier, such as a published model ID. */
+  collection: string;
+  /** Record type within the collection. */
+  type: string;
+  /** Omitted for creation; present for an edit. */
+  recordId?: string;
+  /** Optional context for creating a child record. */
+  parentId?: string;
+};
+
+/** The provider's values and labels for the trusted Workshop editor. */
+export type GadgetRecordForm = {
+  /** Visible record or collection title. */
+  title: string;
+  /** Current revision, or null for creation. */
+  revision: string | null;
+  /** Only fields that this editor may write. */
+  fields: Array<{
+    /** Provider field ID. */
+    name: string;
+    /** Visible field label. */
+    label: string;
+    /** Current field value. */
+    value: string | null;
+    /** Permitted values when the field is a selection. */
+    options?: Array<{value: string; label: string}>;
+  }>;
+};
+
+/** A user save, submitted by the authenticated Workshop client, not a Gadget session. */
+export type GadgetRecordSave = {
+  /** Stable request ID. The provider must make retries idempotent for the same actor and input. */
+  requestId: string;
+  /** The target that Workshop displayed to the user. */
+  target: GadgetRecordTarget;
+  /** Revision shown by the editor, or null for creation. */
+  expectedRevision: string | null;
+  /** Values displayed in the editor. The provider must allowlist every field. */
+  fields: Record<string, string | null>;
+};
+
+/** Receipt of a committed user save. */
+export type GadgetRecordSaveReceipt = {
+  /** Record that the provider created or updated. */
+  recordId: string;
+  /** Revision after the transaction committed. */
+  revision: string;
+};
+
 /** Describes metadata about a specific instance of a resource. Returned by Gatekeeper.describe(). */
 export type ResourceDescription = {
   /**
@@ -323,6 +374,9 @@ export type ResourceDescription = {
    * `getTypeScriptTypes()` method.
    */
   tsType: string;
+
+  /** The resource implements the authenticated Gadget record access and save methods. Not a grant. */
+  hasGadgetRecordEditor?: true;
 
   /** Indicates that getSlashCommandProvider() is available. */
   hasSlashCommands?: true;
@@ -1320,6 +1374,24 @@ export interface Gatekeeper<Session> extends DurableObject {
    * call without it is a session outside any chat: `{branch: null}`.
    */
   startSession(approvalQueue: RpcStub<ApprovalQueue>, branch?: BranchView): Promise<Session>;
+
+  /**
+   * UI hint only. Check this actor's current permissions and the explicit grant for this gadget.
+   * The actor verifier comes from the signed-in Workshop user's own account, never a gadget stub.
+   */
+  canSaveGadgetRecord?(actor: Fetcher<GatekeeperUserVerifier>, gadget: string,
+      target: GadgetRecordTarget): Promise<boolean>;
+
+  /** Reads the editor as this actor. Returns null when the target or grant is unavailable. */
+  getGadgetRecordForm?(actor: Fetcher<GatekeeperUserVerifier>, gadget: string,
+      target: GadgetRecordTarget): Promise<GadgetRecordForm | null>;
+
+  /**
+   * Commit a direct user save. Recheck the live actor, gadget grant, target, fields and revision
+   * when applying the write. Never expose this operation through startSession().
+   */
+  saveGadgetRecord?(actor: Fetcher<GatekeeperUserVerifier>, gadget: string,
+      save: GadgetRecordSave): Promise<GadgetRecordSaveReceipt>;
 
   /**
    * Bounded, user-specific metadata the agent uses to discover entries reachable through this

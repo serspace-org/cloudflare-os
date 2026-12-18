@@ -27,7 +27,7 @@ vi.mock('@cloudflare/kumo', () => ({
   Text: ({ children }: { children: ReactNode }) => children,
 }))
 
-import GadgetUI from './GadgetUI'
+import GadgetUI, { type GadgetUiSource } from './GadgetUI'
 
 interface TestGadget {
   read(): string
@@ -38,7 +38,11 @@ interface TestGadget {
 // The main object of the frame's session, as the runtime sees it.
 interface TestFrameRoot {
   gadget: TestGadget
-  host: { openAgentChat(chatToken: unknown): Promise<void> }
+  host: {
+    openAgentChat(chatToken: unknown): Promise<void>
+    canSaveRecord(binding: unknown, target: unknown): Promise<boolean>
+    editRecord(binding: unknown, target: unknown): Promise<unknown>
+  }
   reportConsole(level: ConsoleLogEvent['level'], message: string[],
                 at?: { url?: string; line?: number; column?: number }): void
   escape(): void
@@ -800,10 +804,16 @@ describe('GadgetUI host', () => {
 
   // Renders the gadget and connects to it as the frame's runtime does, returning the host.
   async function renderHost(
-      onOpenAgentChat?: (chatToken: string, signal: AbortSignal) => Promise<void>) {
+      onOpenAgentChat?: (chatToken: string, signal: AbortSignal) => Promise<void>,
+      recordMethods?: Pick<GadgetUiSource, 'canSaveRecord' | 'openRecordEditor'>) {
     const gadget = fakeGadget('value', 'document.body.textContent = "ui"')
     await act(async () => {
-      root.render(<GadgetUI gadget={gadget.stub} height="100px"
+      const source = recordMethods ? {
+        getUiBundle: (...args: Parameters<GadgetClient['getUiBundle']>) => gadget.stub.getUiBundle(...args),
+        connectToGadget: (...args: Parameters<GadgetClient['connectToGadget']>) => gadget.stub.connectToGadget(...args),
+        ...recordMethods,
+      } : gadget.stub
+      root.render(<GadgetUI gadget={source} height="100px"
         onOpenAgentChat={onOpenAgentChat} />)
     })
     await vi.waitFor(() => expect(container.querySelector('iframe')).not.toBeNull())
@@ -814,6 +824,18 @@ describe('GadgetUI host', () => {
     await expect(frameRoot.gadget.read()).resolves.toBe('value')
     return frameRoot.host
   }
+
+  it('lets the frame query permission but refuses to open a writer without user activation', async () => {
+    const canSaveRecord = vi.fn<NonNullable<GadgetUiSource['canSaveRecord']>>(async () => true)
+    const openRecordEditor = vi.fn<NonNullable<GadgetUiSource['openRecordEditor']>>(async () => null)
+    const host = await renderHost(undefined, { canSaveRecord, openRecordEditor })
+    const target = { collection: 'company', type: 'task', recordId: 'one' }
+    await expect(host.canSaveRecord('DOMAIN', { ...target, actor: 'not trusted' })).resolves.toBe(true)
+    expect(canSaveRecord).toHaveBeenCalledExactlyOnceWith('DOMAIN', target)
+    await expect(host.canSaveRecord('DOMAIN', { ...target, recordId: ['one'] })).resolves.toBe(false)
+    await expect(host.editRecord('DOMAIN', target)).resolves.toBeNull()
+    expect(openRecordEditor).not.toHaveBeenCalled()
+  })
 
   it('hands openAgentChat() to the page with the token', async () => {
     const onOpenAgentChat = vi.fn<(chatToken: string, signal: AbortSignal) => Promise<void>>(async () => {})
