@@ -1,3 +1,4 @@
+import type { GadgetRecordActionInvoker, GadgetRecordEditor } from "@gadgets/workshop-shared/api";
 import { RpcCompatible, RpcStub, RpcTarget } from "capnweb";
 import type { ChatTimelineHead, GadgetSnapshotClient } from "@gadgets/workshop-shared/api";
 import { skipRpcValidation, validateRpc } from "capnweb-validate";
@@ -24,7 +25,7 @@ import { applyCodeChange, changedGadgets, codeChangeSerializedSize, composeCodeC
   MAX_CODE_CHANGE_SIZE, transformCodeChange, validateCodeChangeContent, validateCodeChangeSchema,
   isGitlinkRef, requireTextFiles, submoduleMessage, type BytesRef, type FileContent,
   type CodeContent, type CodeChange } from "@gadgets/workshop-shared/code-change";
-import { type AgentCatalog, type ApplyActionsResult, type BranchId, type BranchView, findResourceType, Gatekeeper, GatekeeperUserVerifier, HookInitiator, ResourceDescription, ApprovalQueue, ActionDescription, ObservationAuthorizer, ObservationDescription, VendorDescription, SupportedResource, resolveRequestedResource, matchesResourceUrlPattern, HookController, HookDescription, ActionKind, GitCache, GitPullHints, type GitPullTransfer, type GitShallowInfo, getResourceTypeId, MAX_BUFFERED_BLOB_SIZE } from "@gadgets/workshop-shared/gatekeeper";
+import { type GadgetRecordAction, type GadgetRecordForm, type GadgetRecordSaveReceipt, type GadgetRecordTarget, type GadgetRecordValue, type AgentCatalog, type ApplyActionsResult, type BranchId, type BranchView, findResourceType, Gatekeeper, GatekeeperUserVerifier, HookInitiator, ResourceDescription, ApprovalQueue, ActionDescription, ObservationAuthorizer, ObservationDescription, VendorDescription, SupportedResource, resolveRequestedResource, matchesResourceUrlPattern, HookController, HookDescription, ActionKind, GitCache, GitPullHints, type GitPullTransfer, type GitShallowInfo, getResourceTypeId, MAX_BUFFERED_BLOB_SIZE } from "@gadgets/workshop-shared/gatekeeper";
 import {
   DurableObject, WorkerEntrypoint, RpcStub as NativeRpcStub,
   RpcTarget as NativeRpcTarget, restore,
@@ -14869,7 +14870,8 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
   async open(userId: string, profileId: string,
              notifyClosed: NativeRpcStub<() => void>,
              shareKey?: string,
-             configureObservers?: RpcStub<ObserverConfigCallback>): Promise<Overseer> {
+             configureObservers?: RpcStub<ObserverConfigCallback>,
+             interactiveSessionExpiresAt = 0): Promise<Overseer> {
     let open = new SharingOpen(
         this.impl, userId, "workspace", {source: shareKey ? "share_key" : "direct"});
     return await open.track(async () => {
@@ -15079,12 +15081,12 @@ export class OverseerDurableObject extends DurableObject<Cloudflare.Env> {
       if (access.role === "use") {
         // "use" collaborators get a restricted capability exposing only the UIs of their gadgets.
         return new UseOverseerInterface(
-            this.impl, profileId, userId, notifyClosed.dup(), access);
+            this.impl, profileId, userId, notifyClosed.dup(), access, interactiveSessionExpiresAt);
       }
 
       return new OverseerClientInterface(
           this.impl, profileId, userId, isOwner, notifyClosed.dup(),
-          ensureCapsules);
+          ensureCapsules, interactiveSessionExpiresAt);
     });
   }
 
@@ -16016,7 +16018,7 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
               private notifyClosed: NativeRpcStub<() => void>,
               // Ambient capsule reconciliation started during open(); listSlashCommands() waits for
               // this so ambient providers are attached when possible.
-               private slashCommandsReady: Promise<void>) {
+               private slashCommandsReady: Promise<void>, private interactiveSessionExpiresAt = 0) {
     super();
     this.#leaveSession = this.isOwner
         ? () => {} : this.impl.joinSession({kind: "build", profileId: this.clientProfileId});
@@ -16329,7 +16331,7 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     // @ts-expect-error An RpcTarget implementing the interface works in place of a stub, but the
     //     type system doesn't know this.
     return new GadgetClientImpl(this.impl, record.id, this.clientUserId,
-        this.#mintedCapabilityHolder());
+        this.#mintedCapabilityHolder(), this.interactiveSessionExpiresAt);
   }
 
   // A "build" session was verified for everything when the workspace opened, so there is nothing
@@ -16339,7 +16341,7 @@ class OverseerClientInterface extends RpcTarget implements Overseer {
     this.impl.getGadgetRecord(id);  // validate it exists
     // @ts-expect-error An RpcTarget implementing the interface works in place of a stub, but the
     //     type system doesn't know this.
-    return new GadgetClientImpl(this.impl, id, this.clientUserId, this.#mintedCapabilityHolder());
+    return new GadgetClientImpl(this.impl, id, this.clientUserId, this.#mintedCapabilityHolder(), this.interactiveSessionExpiresAt);
   }
 
   async isViewOnly(id: WorkpieceId): Promise<boolean> {
@@ -17885,7 +17887,7 @@ class UseOverseerInterface extends RpcTarget implements Overseer {
               private clientProfileId: string,
               private clientUserId: string,
               private notifyClosed: NativeRpcStub<() => void>,
-              private access: CollaboratorAccess) {
+              private access: CollaboratorAccess, private interactiveSessionExpiresAt = 0) {
     super();
     this.#leaveSession = this.impl.joinSession({kind: "use", profileId: this.clientProfileId});
     this.#leavePresence = joinSessionPresence(
@@ -18021,7 +18023,8 @@ class UseOverseerInterface extends RpcTarget implements Overseer {
       }
       // @ts-expect-error An RpcTarget implementing the interface works in place of a stub, but the
       //     type system doesn't know this.
-      return new UseGadgetClientInterface(this.impl, id, this.clientUserId, this.clientProfileId);
+      return new UseGadgetClientInterface(this.impl, id, this.clientUserId, this.clientProfileId,
+          this.interactiveSessionExpiresAt);
     });
   }
 
@@ -18821,6 +18824,244 @@ async function adminProfile(impl: OverseerImpl, admin: string): Promise<AiChatAu
       {type: "user", id: admin, name: admin};
 }
 
+type RecordEditorGatekeeper = Gatekeeper<unknown> & Required<Pick<Gatekeeper<unknown>,
+    "canSaveGadgetRecord" | "getGadgetRecordForm" | "saveGadgetRecord" | "deleteGadgetRecord" |
+    "getGadgetRecordActions" | "applyGadgetRecordAction">>;
+
+// Longest `text` value the trusted editor will submit. The provider validates its own fields; this
+// only keeps a pathological form from turning one save into an unbounded request.
+const MAX_RECORD_FIELD_LENGTH = 4096;
+
+// Use only the accepted binding and the browser user's own eligible account. Do not borrow
+// the account that opened the connection, or let a provider receipt stand in for a live check.
+//
+// Resolution is re-run before every write (see RecordEditorBinding.resolve), not just when the
+// editor opens: between opening and saving, the binding can be repointed, the connection can be
+// blocked pending a scope-widening restart, and the user's account can be disconnected or lose its
+// grant. The actor handed to the provider is always the one resolved for that call.
+async function gadgetRecordEditor(impl: OverseerImpl, id: WorkpieceId, binding: string,
+    user: DurableObjectStub<UserDurableObject>) {
+  const resolve = () => {
+    const bindings = impl.getGadgetRecord(id).bindings;
+    const edge = Object.hasOwn(bindings, binding) ? bindings[binding] : undefined;
+    if (!edge || edge.pending) return null;
+    // A connection whose scope just widened is unusable until the scheduled restart severs the
+    // sessions that were never verified against it (see #gatekeepersPendingRestart). Every other
+    // client-reachable route checks this; skipping it here would make the editor the one way in.
+    if (!impl.gatekeeperUsable(edge.target)) return null;
+    const record = impl.storage.gatekeepers.get(edge.target);
+    const source = observerVerifierSource(record);
+    return source && source !== "kernel" ? {target: edge.target, vendorId: source.vendorId} : null;
+  };
+  const gadget = impl.ctx.id.toString() + "/" + id;
+  // Resolves the binding, the provider's opt-in and this user's own eligible account, from
+  // scratch. Run once to open an editor and again before every write it commits, so a binding
+  // repointed, a connection blocked, an account disconnected or a grant dropped in between is
+  // caught. Returns null if any of it no longer holds.
+  const bind = async () => {
+    const before = resolve();
+    if (!before) return null;
+    const facet = await impl.getGatekeeperFacet(before.target);
+    if (!(await facet.describe()).hasGadgetRecordEditor) return null;
+    const accounts = await user.selectableGatekeeperUsers(before.vendorId);
+    const after = resolve();
+    // One eligible account only: with two, nothing here can ask the user which of their accounts
+    // to write as, and picking for them would write through whichever was listed first.
+    if (accounts.length !== 1 || after?.target !== before.target
+        || after.vendorId !== before.vendorId) {
+      return null;
+    }
+    return {target: before.target, facet: facet as Fetcher<RecordEditorGatekeeper>,
+      actor: accounts[0]!.verifier, gadget};
+  };
+  const bound = await bind();
+  if (!bound) return null;
+  return {...bound, reresolve: async () => {
+    const again = await bind();
+    // The same connection, not merely some connection this name now points at.
+    return again?.target === bound.target ? again : null;
+  }};
+}
+
+type RecordEditorBinding = NonNullable<Awaited<ReturnType<typeof gadgetRecordEditor>>>;
+// What a write gets: the binding and the account resolved for that write alone.
+type RecordWriteBinding = NonNullable<Awaited<ReturnType<RecordEditorBinding["reresolve"]>>>;
+
+// Shared by the editor and the action invoker: everything a write must re-establish between the
+// user's click and the provider call, and the per-input request ID the provider dedupes on.
+class RecordWriter {
+  readonly #requests = new Map<string, string>();
+
+  constructor(private binding: RecordEditorBinding, private sessionExpiresAt: number) {}
+
+  // One request ID per distinct submission, stable across retries of that same submission: a
+  // provider that replays a committed request ID therefore replays only an identical write, and a
+  // user who edits a value after an uncertain failure gets a new request rather than the first
+  // commit's receipt.
+  requestId(input: string): string {
+    let existing = this.#requests.get(input);
+    if (existing === undefined) {
+      existing = crypto.randomUUID();
+      // Bounded: one entry per distinct submission from one open editor.
+      if (this.#requests.size >= 32) this.#requests.clear();
+      this.#requests.set(input, existing);
+    }
+    return existing;
+  }
+
+  async bind(): Promise<RecordWriteBinding> {
+    if (this.sessionExpiresAt <= Date.now()) throw new Error("Sign in again before you save.");
+    const bound = await this.binding.reresolve();
+    if (!bound) throw new Error("The connection changed. Reopen the editor.");
+    if (this.sessionExpiresAt <= Date.now()) throw new Error("Sign in again before you save.");
+    return bound;
+  }
+}
+
+function refuse(): never { throw new Error("This value is not available in the editor."); }
+
+// Checks the user's submission against the form the provider itself returned, so a field, a kind,
+// an option or a null the provider never offered cannot reach it. Throws on the first refusal.
+function checkedRecordFields(form: GadgetRecordForm, fields: Record<string, GadgetRecordValue>)
+    : Record<string, GadgetRecordValue> {
+  const byName = new Map(form.fields.map(field => [field.name, field]));
+  for (const [key, value] of Object.entries(fields)) {
+    const field = byName.get(key);
+    if (!field) refuse();
+    if (value === null) {
+      if (!field.nullable) refuse();
+      continue;
+    }
+    switch (field.kind) {
+      case "select":
+        if (!field.options?.some(option => option.value === value)) refuse();
+        break;
+      case "boolean":
+        if (typeof value !== "boolean") refuse();
+        break;
+      case "number":
+        if (typeof value !== "number" || !Number.isFinite(value)) refuse();
+        break;
+      case "text":
+        if (typeof value !== "string" || value.length > MAX_RECORD_FIELD_LENGTH) refuse();
+        break;
+      default:
+        // A kind this Workshop does not render is never submitted (see GadgetRecordField).
+        refuse();
+    }
+  }
+  return fields;
+}
+
+@validateRpc()
+class GadgetRecordEditorImpl extends RpcTarget implements GadgetRecordEditor {
+  readonly #writer: RecordWriter;
+
+  constructor(binding: RecordEditorBinding, private target: GadgetRecordTarget,
+      private form: GadgetRecordForm, sessionExpiresAt: number,
+      private leaveSession?: () => void) {
+    super();
+    this.#writer = new RecordWriter(binding, sessionExpiresAt);
+  }
+
+  [Symbol.dispose]() { this.leaveSession?.(); }
+
+  getForm(): GadgetRecordForm { return this.form; }
+
+  async save(fields: Record<string, GadgetRecordValue>): Promise<GadgetRecordSaveReceipt> {
+    const checked = checkedRecordFields(this.form, fields);
+    const requestId = this.#writer.requestId("save:" + canonicalFieldKey(checked));
+    const {facet, actor, gadget} = await this.#writer.bind();
+    return facet.saveGadgetRecord(actor, gadget, {
+      requestId, target: this.target, expectedRevision: this.form.revision, fields: checked,
+    });
+  }
+
+  async delete(): Promise<void> {
+    // Only what the provider itself marked deletable, and never a record that does not exist yet.
+    if (!this.form.deletable || this.form.revision === null || this.target.recordId === undefined) {
+      throw new Error("This record cannot be deleted from the editor.");
+    }
+    const requestId = this.#writer.requestId("delete");
+    const {facet, actor, gadget} = await this.#writer.bind();
+    await facet.deleteGadgetRecord(actor, gadget, {
+      requestId, target: this.target, expectedRevision: this.form.revision,
+    });
+  }
+}
+
+@validateRpc()
+class GadgetRecordActionInvokerImpl extends RpcTarget implements GadgetRecordActionInvoker {
+  readonly #writer: RecordWriter;
+
+  constructor(binding: RecordEditorBinding, private target: GadgetRecordTarget,
+      private action: GadgetRecordAction, private revision: string | null,
+      sessionExpiresAt: number, private leaveSession?: () => void) {
+    super();
+    this.#writer = new RecordWriter(binding, sessionExpiresAt);
+  }
+
+  [Symbol.dispose]() { this.leaveSession?.(); }
+
+  describe(): GadgetRecordAction { return this.action; }
+
+  async apply(): Promise<GadgetRecordSaveReceipt> {
+    const requestId = this.#writer.requestId("action");
+    const {facet, actor, gadget} = await this.#writer.bind();
+    return facet.applyGadgetRecordAction(actor, gadget, {
+      requestId, target: this.target, actionId: this.action.id, expectedRevision: this.revision,
+    });
+  }
+}
+
+// Stable text for one submission's values, so retrying it reuses its request ID. Sorted by name,
+// with each value's type in the key: `1` and `"1"` are different submissions.
+function canonicalFieldKey(fields: Record<string, GadgetRecordValue>): string {
+  return Object.keys(fields).toSorted()
+      .map(name => JSON.stringify([name, typeof fields[name], fields[name]])).join(",");
+}
+
+async function openGadgetRecordEditor(impl: OverseerImpl, id: WorkpieceId, binding: string,
+    user: DurableObjectStub<UserDurableObject>, target: GadgetRecordTarget,
+    sessionExpiresAt: number, holder?: SessionHolder): Promise<GadgetRecordEditor | null> {
+  if (sessionExpiresAt <= Date.now()) return null;
+  const editor = await gadgetRecordEditor(impl, id, binding, user);
+  if (!editor) return null;
+  const form = await editor.facet.getGadgetRecordForm(editor.actor, editor.gadget, target);
+  if (!form || !await editor.reresolve() || sessionExpiresAt <= Date.now()) return null;
+  return new GadgetRecordEditorImpl(editor, target, form, sessionExpiresAt,
+      holder && impl.joinSession(holder, id));
+}
+
+async function listGadgetRecordActions(impl: OverseerImpl, id: WorkpieceId, binding: string,
+    user: DurableObjectStub<UserDurableObject>, target: GadgetRecordTarget,
+    sessionExpiresAt: number): Promise<GadgetRecordAction[]> {
+  if (sessionExpiresAt <= Date.now()) return [];
+  const editor = await gadgetRecordEditor(impl, id, binding, user);
+  if (!editor) return [];
+  return editor.facet.getGadgetRecordActions(editor.actor, editor.gadget, target);
+}
+
+async function openGadgetRecordAction(impl: OverseerImpl, id: WorkpieceId, binding: string,
+    user: DurableObjectStub<UserDurableObject>, target: GadgetRecordTarget, actionId: string,
+    sessionExpiresAt: number, holder?: SessionHolder)
+    : Promise<GadgetRecordActionInvoker | null> {
+  if (sessionExpiresAt <= Date.now()) return null;
+  const editor = await gadgetRecordEditor(impl, id, binding, user);
+  if (!editor) return null;
+  // The Gadget names an action by ID; what the user is shown is the provider's own current entry
+  // for it, never anything the Gadget supplied. An ID the provider no longer offers opens nothing.
+  const actions = await editor.facet.getGadgetRecordActions(editor.actor, editor.gadget, target);
+  const action = actions.find(candidate => candidate.id === actionId);
+  if (!action || !await editor.reresolve() || sessionExpiresAt <= Date.now()) return null;
+  // An action's revision fence, when the provider gives one, comes from the form it would show for
+  // the same target -- read here rather than from the Gadget, which has no trusted revision.
+  const form = await editor.facet.getGadgetRecordForm(editor.actor, editor.gadget, target);
+  if (!await editor.reresolve() || sessionExpiresAt <= Date.now()) return null;
+  return new GadgetRecordActionInvokerImpl(editor, target, action, form?.revision ?? null,
+      sessionExpiresAt, holder && impl.joinSession(holder, id));
+}
+
 // Capability representing one gadget workpiece, handed to "build"-role sessions via
 // Overseer.createGadget()/getGadget().
 //
@@ -18830,10 +19071,33 @@ async function adminProfile(impl: OverseerImpl, admin: string): Promise<AiChatAu
 // would let a scope widening find no session to sever.
 @validateRpc()
 class GadgetClientImpl extends RpcTarget implements GadgetClient {
+  async canSaveRecord(binding: string, target: GadgetRecordTarget): Promise<boolean> {
+    if (this.interactiveSessionExpiresAt <= Date.now()) return false;
+    const editor = await gadgetRecordEditor(this.impl, this.id, binding, this.#clientUser);
+    return editor ? await editor.facet.canSaveGadgetRecord(editor.actor, editor.gadget, target) : false;
+  }
+
+  async openRecordEditor(binding: string, target: GadgetRecordTarget): Promise<GadgetRecordEditor | null> {
+    return openGadgetRecordEditor(this.impl, this.id, binding, this.#clientUser, target,
+        this.interactiveSessionExpiresAt, this.joinedAs);
+  }
+
+  async listRecordActions(binding: string, target: GadgetRecordTarget): Promise<GadgetRecordAction[]> {
+    return listGadgetRecordActions(this.impl, this.id, binding, this.#clientUser, target,
+        this.interactiveSessionExpiresAt);
+  }
+
+  async openRecordAction(binding: string, target: GadgetRecordTarget, actionId: string)
+      : Promise<GadgetRecordActionInvoker | null> {
+    return openGadgetRecordAction(this.impl, this.id, binding, this.#clientUser, target, actionId,
+        this.interactiveSessionExpiresAt, this.joinedAs);
+  }
+
   #leaveSession?: () => void;
 
   constructor(private impl: OverseerImpl, private id: WorkpieceId,
-      private clientUserId: string, private joinedAs?: SessionHolder) {
+      private clientUserId: string, private joinedAs?: SessionHolder,
+      private interactiveSessionExpiresAt = 0) {
     super();
     if (joinedAs) this.#leaveSession = impl.joinSession(joinedAs);
   }
@@ -19158,6 +19422,28 @@ class GadgetClientImpl extends RpcTarget implements GadgetClient {
 // fails to compile here until a developer decides whether "use" callers may invoke it.
 @validateRpc()
 class UseGadgetClientInterface extends RpcTarget implements GadgetClient {
+  async canSaveRecord(binding: string, target: GadgetRecordTarget): Promise<boolean> {
+    if (this.interactiveSessionExpiresAt <= Date.now()) return false;
+    const editor = await gadgetRecordEditor(this.impl, this.id, binding, this.#clientUser);
+    return editor ? await editor.facet.canSaveGadgetRecord(editor.actor, editor.gadget, target) : false;
+  }
+
+  async openRecordEditor(binding: string, target: GadgetRecordTarget): Promise<GadgetRecordEditor | null> {
+    return openGadgetRecordEditor(this.impl, this.id, binding, this.#clientUser, target,
+        this.interactiveSessionExpiresAt, {kind: "use", profileId: this.clientProfileId});
+  }
+
+  async listRecordActions(binding: string, target: GadgetRecordTarget): Promise<GadgetRecordAction[]> {
+    return listGadgetRecordActions(this.impl, this.id, binding, this.#clientUser, target,
+        this.interactiveSessionExpiresAt);
+  }
+
+  async openRecordAction(binding: string, target: GadgetRecordTarget, actionId: string)
+      : Promise<GadgetRecordActionInvoker | null> {
+    return openGadgetRecordAction(this.impl, this.id, binding, this.#clientUser, target, actionId,
+        this.interactiveSessionExpiresAt, {kind: "use", profileId: this.clientProfileId});
+  }
+
   // Only ever minted for "use" collaborators, so it always counts toward #hasCollaboratorSession,
   // as a session holding this gadget: a client can dispose their UseOverseerInterface while
   // retaining this, and a retained capability that escaped the count would let a scope widening
@@ -19165,7 +19451,7 @@ class UseGadgetClientInterface extends RpcTarget implements GadgetClient {
   #leaveSession: () => void;
 
   constructor(private impl: OverseerImpl, private id: WorkpieceId,
-      private clientUserId: string, private clientProfileId: string) {
+      private clientUserId: string, private clientProfileId: string, private interactiveSessionExpiresAt = 0) {
     super();
     this.#leaveSession = impl.joinSession({kind: "use", profileId: clientProfileId}, id);
   }

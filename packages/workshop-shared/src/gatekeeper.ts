@@ -287,6 +287,124 @@ export type AccountDescription = {
   providesUi?: { title: string; icon?: AvatarImage };
 }
 
+/** The provider-scoped record a Workshop user intends to create or edit. */
+export type GadgetRecordTarget = {
+  /** Collection identifier, such as a published model ID. */
+  collection: string;
+  /** Record type within the collection. */
+  type: string;
+  /** Omitted for creation; present for an edit. */
+  recordId?: string;
+  /** Optional context for creating a child record. */
+  parentId?: string;
+};
+
+/** A field value the trusted Workshop editor can show and submit. */
+export type GadgetRecordValue = string | number | boolean | null;
+
+/** How the trusted Workshop editor renders and constrains one writable field. */
+export type GadgetRecordField = {
+  /** Provider field ID. */
+  name: string;
+  /** Visible field label. */
+  label: string;
+  /**
+   * How the Workshop renders the field, and what values it will submit for it: a `text` field
+   * submits a string, `number` a finite number, `boolean` a boolean, and `select` one of
+   * `options`. A kind the Workshop does not know is not rendered and is never submitted, so a
+   * provider adding one must keep working against an older Workshop.
+   */
+  kind: "text" | "number" | "boolean" | "select";
+  /** Current field value. */
+  value: GadgetRecordValue;
+  /**
+   * The field may be cleared back to null, which the Workshop offers explicitly. Without it an
+   * emptied `text` field submits "", never null, so "" and "absent" stay distinguishable.
+   */
+  nullable?: true;
+  /** Permitted values. Required for `select`; ignored for every other kind. */
+  options?: Array<{value: string; label: string}>;
+};
+
+/** The provider's values and labels for the trusted Workshop editor. */
+export type GadgetRecordForm = {
+  /** Visible record or collection title. */
+  title: string;
+  /** Current revision, or null for creation. */
+  revision: string | null;
+  /** Only fields that this editor may write. */
+  fields: GadgetRecordField[];
+  /** This record may be deleted through the editor. Never set for a creation. */
+  deletable?: true;
+};
+
+/** A user save, submitted by the authenticated Workshop client, not a Gadget session. */
+export type GadgetRecordSave = {
+  /**
+   * Stable request ID. The provider must make a retry of the SAME request idempotent, and must
+   * refuse a request ID it has already committed with different `fields` rather than replaying
+   * the first commit: the Workshop mints a fresh ID whenever the submitted values change, so a
+   * repeat of one ID is a retry and a repeat with other values is a replay attempt.
+   */
+  requestId: string;
+  /** The target that Workshop displayed to the user. */
+  target: GadgetRecordTarget;
+  /** Revision shown by the editor, or null for creation. */
+  expectedRevision: string | null;
+  /**
+   * Values the user changed in the editor, by field name. Omitted names are unchanged; an
+   * explicit null clears a `nullable` field. The provider must allowlist every field.
+   */
+  fields: Record<string, GadgetRecordValue>;
+};
+
+/** A user deletion, submitted by the authenticated Workshop client, not a Gadget session. */
+export type GadgetRecordDelete = {
+  /** Stable request ID; a retry of the same deletion must be idempotent. */
+  requestId: string;
+  /** The target that Workshop displayed to the user. */
+  target: GadgetRecordTarget;
+  /** Revision shown by the editor. */
+  expectedRevision: string;
+};
+
+/**
+ * One mutation the provider defines for a record, invoked by name instead of through a form. This
+ * is what lets a Gadget's own checkbox, drag target or button commit a change: the Gadget names an
+ * action the provider offered, and the Workshop -- not the Gadget -- asks the user to confirm it in
+ * the provider's own words. The Gadget never chooses a field or a value.
+ */
+export type GadgetRecordAction = {
+  /** Provider action ID, stable for this target. */
+  id: string;
+  /** Visible action label, such as "Mark done". */
+  label: string;
+  /** Exactly what applying the action does, in the provider's words, for the trusted confirmation. */
+  confirm: string;
+  /** The action destroys data. The Workshop labels its confirmation accordingly. */
+  destructive?: true;
+};
+
+/** A user's invocation of one provider-defined record action. */
+export type GadgetRecordActionRequest = {
+  /** Stable request ID; a retry of the same invocation must be idempotent. */
+  requestId: string;
+  /** The target that Workshop displayed to the user. */
+  target: GadgetRecordTarget;
+  /** The action ID, exactly as the provider offered it for this target. */
+  actionId: string;
+  /** Revision the action was offered against, or null when the provider gave none. */
+  expectedRevision: string | null;
+};
+
+/** Receipt of a committed user save. */
+export type GadgetRecordSaveReceipt = {
+  /** Record that the provider created or updated. */
+  recordId: string;
+  /** Revision after the transaction committed. */
+  revision: string;
+};
+
 /** Describes metadata about a specific instance of a resource. Returned by Gatekeeper.describe(). */
 export type ResourceDescription = {
   /**
@@ -323,6 +441,14 @@ export type ResourceDescription = {
    * `getTypeScriptTypes()` method.
    */
   tsType: string;
+
+  /**
+   * The resource implements EVERY authenticated Gadget record method -- canSaveGadgetRecord,
+   * getGadgetRecordForm, saveGadgetRecord, deleteGadgetRecord, getGadgetRecordActions and
+   * applyGadgetRecordAction. It is one flag rather than six because the Workshop refuses the whole
+   * surface unless the provider opted into all of it. Not a grant: every call still authorizes.
+   */
+  hasGadgetRecordEditor?: true;
 
   /** Indicates that getSlashCommandProvider() is available. */
   hasSlashCommands?: true;
@@ -1320,6 +1446,54 @@ export interface Gatekeeper<Session> extends DurableObject {
    * call without it is a session outside any chat: `{branch: null}`.
    */
   startSession(approvalQueue: RpcStub<ApprovalQueue>, branch?: BranchView): Promise<Session>;
+
+  /**
+   * UI hint only. Check this actor's current permissions and the explicit grant for this gadget.
+   * The actor verifier comes from the signed-in Workshop user's own account, never a gadget stub.
+   *
+   * Every method in this group takes a fresh `actor` the Workshop resolved immediately before the
+   * call, from the browsing user's own connected account -- never the account that opened the
+   * connection, and never anything a Gadget handed over. `gadget` names the one Gadget the user is
+   * looking at, so a grant can be scoped to it. A receipt from an earlier call is not a
+   * permission: recheck the live actor and grant inside the write's own transaction.
+   */
+  canSaveGadgetRecord?(actor: Fetcher<GatekeeperUserVerifier>, gadget: string,
+      target: GadgetRecordTarget): Promise<boolean>;
+
+  /** Reads the editor as this actor. Returns null when the target or grant is unavailable. */
+  getGadgetRecordForm?(actor: Fetcher<GatekeeperUserVerifier>, gadget: string,
+      target: GadgetRecordTarget): Promise<GadgetRecordForm | null>;
+
+  /**
+   * Commit a direct user save. Recheck the live actor, gadget grant, target, fields and revision
+   * when applying the write. Never expose this operation through startSession().
+   */
+  saveGadgetRecord?(actor: Fetcher<GatekeeperUserVerifier>, gadget: string,
+      save: GadgetRecordSave): Promise<GadgetRecordSaveReceipt>;
+
+  /**
+   * Commit a direct user deletion of a record the editor reported as `deletable`. Recheck
+   * everything saveGadgetRecord() rechecks, and refuse unless this actor may delete this record.
+   */
+  deleteGadgetRecord?(actor: Fetcher<GatekeeperUserVerifier>, gadget: string,
+      request: GadgetRecordDelete): Promise<void>;
+
+  /**
+   * The actions this actor may apply to this target right now, for the Gadget's own controls
+   * (a checkbox, a drag target). UI hint only, like canSaveGadgetRecord(): the Gadget learns only
+   * the labels, and applyGadgetRecordAction() authorizes. Return [] when there are none.
+   */
+  getGadgetRecordActions?(actor: Fetcher<GatekeeperUserVerifier>, gadget: string,
+      target: GadgetRecordTarget): Promise<GadgetRecordAction[]>;
+
+  /**
+   * Commit one provider-defined record action the user confirmed. The action ID names a mutation
+   * this provider defined; a Gadget can only pick from what getGadgetRecordActions() offered, so
+   * refuse an ID that is not currently offered for this exact actor, gadget and target rather than
+   * trusting the one the Workshop forwards.
+   */
+  applyGadgetRecordAction?(actor: Fetcher<GatekeeperUserVerifier>, gadget: string,
+      request: GadgetRecordActionRequest): Promise<GadgetRecordSaveReceipt>;
 
   /**
    * Bounded, user-specific metadata the agent uses to discover entries reachable through this
