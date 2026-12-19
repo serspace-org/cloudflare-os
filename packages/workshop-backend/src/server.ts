@@ -115,13 +115,20 @@ const CLI_ADMINS_ONLY =
 
 // =======================================================================================
 
+// A sign-in with no expiry of its own, for the deployments that have no Access JWT to lapse. A
+// number rather than Infinity so it crosses RPC and compares like any other deadline.
+const UNFENCED_SESSION_EXPIRY = Number.MAX_SAFE_INTEGER;
+
 @validateRpc()
 class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
   constructor(private ctx: ExecutionContext, private env: Env,
       userId: DurableObjectId,
       private abortSession: (reason: Error) => void,
       private via: Exclude<AdminVia, "gatekeeper">,
-      private accessSession?: { jwt: string; expiresAt: number }) {
+      private accessSession?: { jwt: string; expiresAt: number },
+      // When this user's interactive sign-in stops being good for a direct record write; see
+      // PublicApiImpl.#interactiveSessionExpiresAt().
+      private interactiveSessionExpiresAt = 0) {
     super();
 
     this.#userId = userId;
@@ -389,7 +396,7 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
     let result;
     try {
       result = await overseer.open(userId, profileId, notifyClosed, shareKey, configureObservers,
-          this.accessSession?.expiresAt);
+          this.interactiveSessionExpiresAt);
     } catch (err) {
       // A denial proves this user's listing for the workspace is stale: revocation tries to drop it
       // (refreshAffectedCollaboratorListings), but that push is best-effort. Only catches entries
@@ -980,7 +987,24 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
       user_id: userId.toString(),
       source: "session_token",
     });
-    return new AuthenticatedApiImpl(this.ctx, this.env, userId, this.abortSession, this.via);
+    return new AuthenticatedApiImpl(this.ctx, this.env, userId, this.abortSession, this.via,
+        undefined, this.#interactiveSessionExpiresAt());
+  }
+
+  /**
+   * When this sign-in stops counting as the signed-in user sitting at a trusted dialog, which is
+   * the fence a direct Gadget record write checks before it commits (GadgetRecordEditor.save).
+   *
+   * On an Access deployment that is the Access JWT's own expiry: every API request carried a
+   * verified JWT, and once it lapses this session is no longer proof of a live sign-in. Without
+   * Access there is no second credential to lapse -- the Workshop's own session token IS the
+   * sign-in, and it is checked on every request -- so a browser session carries no further fence.
+   * A `cli` session is never a user at a dialog and gets none at all.
+   */
+  #interactiveSessionExpiresAt(): number {
+    if (this.via === "cli") return 0;
+    if (this.accessSession) return (this.accessSession.payload.exp ?? 0) * 1000;
+    return UNFENCED_SESSION_EXPIRY;
   }
 
   async authenticateFromCfAccess(): Promise<AuthenticatedApi> {
@@ -1007,7 +1031,8 @@ class PublicApiImpl extends RpcTarget implements PublicApi {
       source: "cf_access",
     });
     return new AuthenticatedApiImpl(this.ctx, this.env, userId, this.abortSession, this.via,
-        { jwt: this.accessSession.jwt, expiresAt: (this.accessSession.payload.exp ?? 0) * 1000 });
+        { jwt: this.accessSession.jwt, expiresAt: (this.accessSession.payload.exp ?? 0) * 1000 },
+        this.#interactiveSessionExpiresAt());
   }
 
   async login(username: string, passwordHash: Uint8Array): Promise<string | null> {

@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
-import type { GadgetRecordEditor } from '@gadgets/workshop-shared/api'
-import type { GadgetRecordForm, GadgetRecordSaveReceipt, GadgetRecordTarget } from '@gadgets/workshop-shared/gatekeeper'
-import { GadgetRecordDialog, recordEditorTarget } from './features/gadget-record-editor/GadgetRecordDialog'
+import type { GadgetRecordActionInvoker, GadgetRecordEditor } from '@gadgets/workshop-shared/api'
+import type { GadgetRecordAction, GadgetRecordForm, GadgetRecordSaveReceipt, GadgetRecordTarget, GadgetRecordValue } from '@gadgets/workshop-shared/gatekeeper'
+import { GadgetRecordActionDialog, GadgetRecordDialog, recordActionId, recordEditorTarget } from './features/gadget-record-editor/GadgetRecordDialog'
 import { Text, Loader, Banner } from '@cloudflare/kumo'
 import { Sparkle } from '@phosphor-icons/react'
 import { RpcStub, RpcTarget, newMessagePortRpcSession } from 'capnweb'
@@ -176,6 +176,9 @@ type HostEvents = {
   reportProblem(message: string): void
   canSaveRecord(binding: string, target: GadgetRecordTarget): Promise<boolean>
   editRecord(binding: string, target: GadgetRecordTarget): Promise<GadgetRecordSaveReceipt | null>
+  listRecordActions(binding: string, target: GadgetRecordTarget): Promise<GadgetRecordAction[]>
+  applyRecordAction(binding: string, target: GadgetRecordTarget,
+                    actionId: string): Promise<GadgetRecordSaveReceipt | null>
   openAgentChat(chatToken: string): Promise<void>
 }
 
@@ -224,11 +227,42 @@ class WorkshopGadgetHost extends RpcTarget implements GadgetHost {
     return this.#events.editRecord(clean.binding, clean.target)
   }
 
+  async listRecordActions(binding: unknown, target: unknown): Promise<GadgetRecordAction[]> {
+    const clean = recordEditorTarget(binding, target)
+    return clean ? this.#events.listRecordActions(clean.binding, clean.target) : []
+  }
+
+  async applyRecordAction(binding: unknown, target: unknown, actionId: unknown)
+      : Promise<GadgetRecordSaveReceipt | null> {
+    const clean = recordEditorTarget(binding, target)
+    const action = recordActionId(actionId)
+    if (!clean || action === null) return null
+    return this.#events.applyRecordAction(clean.binding, clean.target, action)
+  }
+
   async openAgentChat(chatToken: string): Promise<void> {
     if (typeof chatToken !== 'string') throw new TypeError('chatToken must be a string.')
     await this.#events.openAgentChat(chatToken)
   }
 }
+
+// The one trusted record dialog GadgetUI may have open, built by the host handler that opened it.
+// `form` and `action` come from the provider through the authenticated capability, never from the
+// gadget, and only these callbacks can commit.
+type RecordDialog =
+  | {
+      kind: 'form'
+      form: GadgetRecordForm
+      close: () => void
+      save: (fields: Record<string, GadgetRecordValue>) => Promise<GadgetRecordSaveReceipt>
+      remove?: () => Promise<void>
+    }
+  | {
+      kind: 'action'
+      action: GadgetRecordAction
+      close: () => void
+      apply: () => Promise<GadgetRecordSaveReceipt>
+    }
 
 // What GadgetUI holds of the frame currently showing, through its host.
 type FrameFocus = {
@@ -339,6 +373,9 @@ export type GadgetUiSource = {
   connectToGadget(chatId?: number): PromiseLike<RpcStub<any>>
   canSaveRecord?(binding: string, target: GadgetRecordTarget): PromiseLike<boolean>
   openRecordEditor?(binding: string, target: GadgetRecordTarget): PromiseLike<RpcStub<GadgetRecordEditor> | null>
+  listRecordActions?(binding: string, target: GadgetRecordTarget): PromiseLike<GadgetRecordAction[]>
+  openRecordAction?(binding: string, target: GadgetRecordTarget,
+                    actionId: string): PromiseLike<RpcStub<GadgetRecordActionInvoker> | null>
 }
 
 interface GadgetUIProps {
@@ -394,15 +431,12 @@ function GadgetUISession({ gadget, height, reloadTrigger, refreshSignal, isVisib
   const handshakePendingRef = useRef<number | null>(null)
   const gadgetRef = useRef(gadget)
   gadgetRef.current = gadget
-  const recordView = useRef({ isVisible, renderMode })
-  recordView.current = { isVisible, renderMode }
+  // Read inside the host handlers, which outlive the render they were created in.
+  const recordView = useRef({ isVisible, renderMode, chatId })
+  recordView.current = { isVisible, renderMode, chatId }
   const recordBusy = useRef(false)
   const recordClose = useRef<() => void>(() => {})
-  const [recordDialog, setRecordDialog] = useState<{
-    form: GadgetRecordForm
-    save: (fields: Record<string, string | null>) => Promise<GadgetRecordSaveReceipt>
-    close: () => void
-  } | null>(null)
+  const [recordDialog, setRecordDialog] = useState<RecordDialog | null>(null)
   useEffect(() => {
     if (!isVisible) recordClose.current()
   }, [isVisible])
@@ -489,64 +523,141 @@ function GadgetUISession({ gadget, height, reloadTrigger, refreshSignal, isVisib
     focusRef.current?.onFocusChange(null)
   }
 
-  const createHost = (frame: FrameFocus, sessionSignal: AbortSignal) => new WorkshopGadgetHost({
-    reportFocus: reported => {
-      const current = focusRef.current
-      if (frameFocusRef.current !== frame || !current) return
-      if (frame.running && frame.waiting) return
-      ++focusEpochRef.current
-      current.onFocusChange(reported)
-    },
-    onNavigate: async navigate => {
-      if (frameFocusRef.current !== frame || !focusRef.current) return
-      // The replaced callback's pending call no longer decides where the frame ends up.
-      ++focusEpochRef.current
-      frame.navigate?.[Symbol.dispose]()
-      const retained = navigate.dup()
-      frame.navigate = retained
-      const anchor = focusRef.current.latestAnchor()
-      if (anchor !== undefined) await sendNavigate(frame, anchor)
-    },
-    reportProblem: reportFocusProblem,
-    canSaveRecord: async (binding, target) => {
-      if (sessionSignal.aborted || !recordView.current.isVisible || recordView.current.renderMode) return false
-      return (await gadgetRef.current.canSaveRecord?.(binding, target)) ?? false
-    },
-    editRecord: async (binding, target) => {
-      if (sessionSignal.aborted || !recordView.current.isVisible || recordView.current.renderMode || recordBusy.current) return null
-      // The frame can request an editor, never submit it. Refuse requests without user activation.
-      if (!navigator.userActivation?.isActive) return null
+  const createHost = (frame: FrameFocus, sessionSignal: AbortSignal) => {
+    // Why a direct write may not happen right now, for the gadget's console, or null if it may.
+    // Checked before opening a dialog and again immediately before every commit, since the view can
+    // change while the dialog is open.
+    const recordWriteRefusal = (): string | null => {
+      if (sessionSignal.aborted || !recordView.current.isVisible) return 'this view is no longer showing'
+      if (recordView.current.renderMode) return 'a snapshot cannot change data'
+      // The gadget's own bindings are the accepted ones, but the code running in this frame is the
+      // code a chat has PROPOSED, which the user has not accepted and may reject. A preview of
+      // unaccepted code must not be able to commit to the real data behind an accepted connection.
+      if (recordView.current.chatId !== undefined) return 'this preview runs proposed code'
+      return null
+    }
+
+    // Serializes the one trusted dialog a frame may have open and refuses a request the user did
+    // not just cause. `navigator.userActivation` covers the whole frame tree, so a click inside the
+    // sandboxed iframe counts.
+    const startRecordWrite = async <T,>(method: string, open: () => Promise<T | null>)
+        : Promise<T | null> => {
+      const refusal = recordWriteRefusal()
+      if (refusal !== null) {
+        reportFocusProblem(`host.${method}() did nothing because ${refusal}.`)
+        return null
+      }
+      if (recordBusy.current) {
+        reportFocusProblem(`host.${method}() did nothing because another change is already open.`)
+        return null
+      }
+      if (!navigator.userActivation?.isActive) {
+        reportFocusProblem(`host.${method}() did nothing because the user did not just interact with the page.`)
+        return null
+      }
       recordBusy.current = true
       try {
-        using editor = await gadgetRef.current.openRecordEditor?.(binding, target)
-        if (!editor || sessionSignal.aborted) return null
-        const form = await editor.getForm()
-        if (sessionSignal.aborted || !recordView.current.isVisible) return null
-        return await new Promise<GadgetRecordSaveReceipt | null>(resolve => {
-          const close = (receipt: GadgetRecordSaveReceipt | null = null) => {
-            sessionSignal.removeEventListener('abort', cancel)
-            recordClose.current = () => {}
-            setRecordDialog(null)
-            resolve(receipt)
-          }
-          const cancel = () => close()
-          recordClose.current = cancel
-          sessionSignal.addEventListener('abort', cancel, { once: true })
-          setRecordDialog({ form, close: cancel, save: async fields => {
-            if (sessionSignal.aborted || !recordView.current.isVisible) throw new Error('The editor is closed.')
-            const receipt = await editor.save(fields)
-            if (recordClose.current === cancel) close(receipt)
-            return receipt
-          } })
-        })
+        return await open()
       } finally {
         recordBusy.current = false
       }
-    },
-    openAgentChat: async chatToken => {
-      await onOpenAgentChatRef.current?.(chatToken, sessionSignal)
-    },
-  })
+    }
+
+    // Shows one trusted dialog and resolves once it closes: with the receipt if the user committed,
+    // and null otherwise. Closes itself if the session ends or the gadget stops being shown.
+    const showRecordDialog = <T,>(build: (finish: (result: T | null) => void) => RecordDialog)
+        : Promise<T | null> => new Promise<T | null>(resolve => {
+      let done = false
+      const finish = (result: T | null) => {
+        if (done) return
+        done = true
+        sessionSignal.removeEventListener('abort', cancel)
+        recordClose.current = () => {}
+        setRecordDialog(null)
+        resolve(result)
+      }
+      const cancel = () => finish(null)
+      recordClose.current = cancel
+      sessionSignal.addEventListener('abort', cancel, { once: true })
+      setRecordDialog(build(finish))
+    })
+
+    return new WorkshopGadgetHost({
+      reportFocus: reported => {
+        const current = focusRef.current
+        if (frameFocusRef.current !== frame || !current) return
+        if (frame.running && frame.waiting) return
+        ++focusEpochRef.current
+        current.onFocusChange(reported)
+      },
+      onNavigate: async navigate => {
+        if (frameFocusRef.current !== frame || !focusRef.current) return
+        // The replaced callback's pending call no longer decides where the frame ends up.
+        ++focusEpochRef.current
+        frame.navigate?.[Symbol.dispose]()
+        const retained = navigate.dup()
+        frame.navigate = retained
+        const anchor = focusRef.current.latestAnchor()
+        if (anchor !== undefined) await sendNavigate(frame, anchor)
+      },
+      reportProblem: reportFocusProblem,
+      canSaveRecord: async (binding, target) => {
+        if (recordWriteRefusal() !== null) return false
+        return (await gadgetRef.current.canSaveRecord?.(binding, target)) ?? false
+      },
+      listRecordActions: async (binding, target) => {
+        if (recordWriteRefusal() !== null) return []
+        return (await gadgetRef.current.listRecordActions?.(binding, target)) ?? []
+      },
+      editRecord: (binding, target) => startRecordWrite('editRecord', async () => {
+        using editor = await gadgetRef.current.openRecordEditor?.(binding, target)
+        if (!editor || sessionSignal.aborted) return null
+        const form = await editor.getForm()
+        if (recordWriteRefusal() !== null) return null
+        return await showRecordDialog<GadgetRecordSaveReceipt>(finish => ({
+          kind: 'form',
+          form,
+          close: () => finish(null),
+          save: async fields => {
+            const refusal = recordWriteRefusal()
+            if (refusal !== null) throw new Error('The editor is closed.')
+            const receipt = await editor.save(fields)
+            finish(receipt)
+            return receipt
+          },
+          // Offered only when the provider itself reported the record deletable.
+          remove: form.deletable
+            ? async () => {
+                if (recordWriteRefusal() !== null) throw new Error('The editor is closed.')
+                await editor.delete()
+                finish(null)
+              }
+            : undefined,
+        }))
+      }),
+      applyRecordAction: (binding, target, actionId) => startRecordWrite('applyRecordAction', async () => {
+        using invoker = await gadgetRef.current.openRecordAction?.(binding, target, actionId)
+        if (!invoker || sessionSignal.aborted) return null
+        // What the user reads is the provider's description of the action, not the gadget's.
+        const action = await invoker.describe()
+        if (recordWriteRefusal() !== null) return null
+        return await showRecordDialog<GadgetRecordSaveReceipt>(finish => ({
+          kind: 'action',
+          action,
+          close: () => finish(null),
+          apply: async () => {
+            if (recordWriteRefusal() !== null) throw new Error('The change is no longer available.')
+            const receipt = await invoker.apply()
+            finish(receipt)
+            return receipt
+          },
+        }))
+      }),
+      openAgentChat: async chatToken => {
+        await onOpenAgentChatRef.current?.(chatToken, sessionSignal)
+      },
+    })
+  }
 
   const navigation = focus?.navigation
   useEffect(() => {
@@ -970,7 +1081,8 @@ function GadgetUISession({ gadget, height, reloadTrigger, refreshSignal, isVisib
         sandbox="allow-scripts allow-pointer-lock allow-popups allow-popups-to-escape-sandbox"
         title="Gadget UI"
       />
-      {recordDialog && <GadgetRecordDialog {...recordDialog} />}
+      {recordDialog?.kind === 'form' && <GadgetRecordDialog {...recordDialog} />}
+      {recordDialog?.kind === 'action' && <GadgetRecordActionDialog {...recordDialog} />}
     </div>
   )
 }

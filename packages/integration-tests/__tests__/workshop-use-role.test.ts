@@ -174,8 +174,16 @@ const DENIED_OVERSEER: Record<Exclude<keyof Overseer, keyof RpcTarget | UseSurfa
   previewRevokeShareLink: ws => ws.previewRevokeShareLink("link"),
 };
 
+// The direct record methods are deliberately NOT denied: a "use" collaborator interacting with a
+// gadget is exactly who they exist for. They are asserted separately below, against an unbound
+// binding name, where the answer is "nothing to write" rather than a refusal.
+const USE_ALLOWED_RECORD_METHODS = [
+  "canSaveRecord", "openRecordEditor", "listRecordActions", "openRecordAction",
+] as const;
+
 const deniedGadget = (chatId: number): Record<
-    Exclude<keyof GadgetClient, keyof RpcTarget | "getId" | "getTitle">,
+    Exclude<keyof GadgetClient, keyof RpcTarget | "getId" | "getTitle"
+        | typeof USE_ALLOWED_RECORD_METHODS[number]>,
     (gadget: RpcStub<GadgetClient>) => unknown> => ({
   setTitle: g => g.setTitle("Title"),
   remove: g => g.remove(),
@@ -248,6 +256,12 @@ it("a use collaborator reaches only the mainline gadget UI", async () => {
   expect(await outcomes(DENIED_OVERSEER, useWs)).toEqual(allDenied(DENIED_OVERSEER));
   const gadgetCalls = deniedGadget(draft);
   expect(await outcomes(gadgetCalls, useGadget)).toEqual(allDenied(gadgetCalls));
+  // Reachable for a "use" collaborator, and empty because DATA is not bound here.
+  const target = { collection: "things", type: "thing", recordId: "one" };
+  await expect(useGadget.canSaveRecord("DATA", target)).resolves.toBe(false);
+  await expect(useGadget.openRecordEditor("DATA", target)).resolves.toBeNull();
+  await expect(useGadget.listRecordActions("DATA", target)).resolves.toEqual([]);
+  await expect(useGadget.openRecordAction("DATA", target, "complete")).resolves.toBeNull();
   expect(await useGadget.getUiBundle()).toEqual({ jsCode: MAINLINE_UI });
 
   expect(await useWs.listActions()).toEqual({ entries: [] });

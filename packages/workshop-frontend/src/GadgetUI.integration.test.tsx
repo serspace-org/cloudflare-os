@@ -5,7 +5,8 @@ import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { newMessagePortRpcSession, RpcPromise, RpcStub, RpcTarget } from 'capnweb'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ConsoleLogEvent, GadgetClient, UiBundle } from '@gadgets/workshop-shared/api'
+import type { ConsoleLogEvent, GadgetClient, GadgetRecordActionInvoker, GadgetRecordEditor, UiBundle } from '@gadgets/workshop-shared/api'
+import type { GadgetRecordAction, GadgetRecordForm, GadgetRecordSaveReceipt, GadgetRecordValue } from '@gadgets/workshop-shared/gatekeeper'
 
 const testGlobal = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 const previousActEnvironment = testGlobal.IS_REACT_ACT_ENVIRONMENT
@@ -18,10 +19,26 @@ afterAll(() => {
   }
 })
 
+// Stand-ins for the record dialogs' chrome: enough structure to click through a real dialog in
+// jsdom, with the library's non-DOM props (variant, loading) dropped rather than forwarded.
 vi.mock('@cloudflare/kumo', () => ({
   Banner: Object.assign(
     ({ description }: { description: ReactNode }) => description,
     { Action: () => null },
+  ),
+  Button: ({ children, loading, variant: _variant, disabled, ...rest }: {
+    children?: ReactNode; loading?: boolean; variant?: string; disabled?: boolean
+  } & Record<string, unknown>) => (
+    <button {...rest} disabled={Boolean(disabled) || Boolean(loading)}>{children}</button>
+  ),
+  Dialog: Object.assign(
+    ({ children }: { children: ReactNode }) => <dialog open>{children}</dialog>,
+    {
+      Root: ({ children, open }: { children: ReactNode; open?: boolean }) => (open ? children : null),
+      Title: ({ children }: { children: ReactNode }) => <h2>{children}</h2>,
+      Description: ({ children }: { children: ReactNode }) => <p>{children}</p>,
+      Close: ({ render }: { render: (props: object) => ReactNode }) => render({}),
+    },
   ),
   Loader: () => null,
   Text: ({ children }: { children: ReactNode }) => children,
@@ -42,6 +59,8 @@ interface TestFrameRoot {
     openAgentChat(chatToken: unknown): Promise<void>
     canSaveRecord(binding: unknown, target: unknown): Promise<boolean>
     editRecord(binding: unknown, target: unknown): Promise<unknown>
+    listRecordActions(binding: unknown, target: unknown): Promise<unknown>
+    applyRecordAction(binding: unknown, target: unknown, actionId: unknown): Promise<unknown>
   }
   reportConsole(level: ConsoleLogEvent['level'], message: string[],
                 at?: { url?: string; line?: number; column?: number }): void
@@ -802,10 +821,14 @@ describe('GadgetUI host', () => {
     container.remove()
   })
 
+  type RecordMethods = Pick<GadgetUiSource,
+      'canSaveRecord' | 'openRecordEditor' | 'listRecordActions' | 'openRecordAction'>
+
   // Renders the gadget and connects to it as the frame's runtime does, returning the host.
   async function renderHost(
       onOpenAgentChat?: (chatToken: string, signal: AbortSignal) => Promise<void>,
-      recordMethods?: Pick<GadgetUiSource, 'canSaveRecord' | 'openRecordEditor'>) {
+      recordMethods?: RecordMethods,
+      chatId?: number) {
     const gadget = fakeGadget('value', 'document.body.textContent = "ui"')
     await act(async () => {
       const source = recordMethods ? {
@@ -813,7 +836,7 @@ describe('GadgetUI host', () => {
         connectToGadget: (...args: Parameters<GadgetClient['connectToGadget']>) => gadget.stub.connectToGadget(...args),
         ...recordMethods,
       } : gadget.stub
-      root.render(<GadgetUI gadget={source} height="100px"
+      root.render(<GadgetUI gadget={source} height="100px" chatId={chatId}
         onOpenAgentChat={onOpenAgentChat} />)
     })
     await vi.waitFor(() => expect(container.querySelector('iframe')).not.toBeNull())
@@ -825,16 +848,309 @@ describe('GadgetUI host', () => {
     return frameRoot.host
   }
 
+  // jsdom has no UserActivation, and GadgetUI refuses a write request without one.
+  function withUserActivation(active: boolean) {
+    Object.defineProperty(navigator, 'userActivation', {
+      configurable: true, value: { isActive: active, hasBeenActive: active },
+    })
+    return () => { Reflect.deleteProperty(navigator, 'userActivation') }
+  }
+
+  const RECORD_TARGET = { collection: 'company', type: 'task', recordId: 'one' }
+
+  // A provider form covering every kind the dialog renders, so a submission exercises each one.
+  const RECORD_FORM: GadgetRecordForm = {
+    title: 'Ship the thing',
+    revision: '7',
+    deletable: true,
+    fields: [
+      { name: 'title', label: 'Title', kind: 'text', value: 'Ship the thing' },
+      { name: 'notes', label: 'Notes', kind: 'text', value: 'draft', nullable: true },
+      { name: 'estimate', label: 'Estimate', kind: 'number', value: 3 },
+      { name: 'done', label: 'Done', kind: 'boolean', value: false },
+      {
+        name: 'status', label: 'Status', kind: 'select', value: 'open',
+        options: [{ value: 'open', label: 'Open' }, { value: 'closed', label: 'Closed' }],
+      },
+    ],
+  }
+
+  const RECORD_ACTION: GadgetRecordAction = {
+    id: 'complete', label: 'Mark done', confirm: 'Marks this task done in the company domain.',
+  }
+
+  // A test double for the editor the Workshop holds. `using` needs the disposer.
+  function fakeEditor(form: GadgetRecordForm, outcome: {
+    save?: (fields: Record<string, GadgetRecordValue>) => Promise<GadgetRecordSaveReceipt>
+    remove?: () => Promise<void>
+  } = {}) {
+    const save = vi.fn<(fields: Record<string, GadgetRecordValue>) => Promise<GadgetRecordSaveReceipt>>(
+      outcome.save ?? (async () => ({ recordId: 'one', revision: '8' })))
+    const remove = vi.fn<() => Promise<void>>(outcome.remove ?? (async () => {}))
+    return {
+      save,
+      remove,
+      stub: {
+        getForm: () => form,
+        save: (fields: Record<string, GadgetRecordValue>) => save(fields),
+        delete: () => remove(),
+        [Symbol.dispose]() {},
+      } as unknown as RpcStub<GadgetRecordEditor>,
+    }
+  }
+
+  function fakeInvoker(action: GadgetRecordAction) {
+    const apply = vi.fn<() => Promise<GadgetRecordSaveReceipt>>(
+      async () => ({ recordId: 'one', revision: '8' }))
+    return {
+      apply,
+      stub: {
+        describe: () => action,
+        apply: () => apply(),
+        [Symbol.dispose]() {},
+      } as unknown as RpcStub<GadgetRecordActionInvoker>,
+    }
+  }
+
+  // The dialog's control for one provider field, found by the label the provider supplied.
+  function field(label: string) {
+    const found = container.querySelector<HTMLInputElement | HTMLSelectElement>(`[aria-label="${label}"]`)
+    if (!found) throw new Error(`No control for ${label}`)
+    return found
+  }
+
+  async function setField(label: string, value: string) {
+    const control = field(label)
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        control instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype,
+        'value')!.set!
+      setter.call(control, value)
+      control.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+  }
+
+  function button(name: string) {
+    const found = [...container.querySelectorAll('button')]
+      .find(candidate => candidate.textContent?.trim() === name)
+    if (!found) throw new Error(`No ${name} button`)
+    return found
+  }
+
+  async function click(name: string) {
+    const target = button(name)
+    await act(async () => { target.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+  }
+
   it('lets the frame query permission but refuses to open a writer without user activation', async () => {
-    const canSaveRecord = vi.fn<NonNullable<GadgetUiSource['canSaveRecord']>>(async () => true)
-    const openRecordEditor = vi.fn<NonNullable<GadgetUiSource['openRecordEditor']>>(async () => null)
-    const host = await renderHost(undefined, { canSaveRecord, openRecordEditor })
-    const target = { collection: 'company', type: 'task', recordId: 'one' }
-    await expect(host.canSaveRecord('DOMAIN', { ...target, actor: 'not trusted' })).resolves.toBe(true)
-    expect(canSaveRecord).toHaveBeenCalledExactlyOnceWith('DOMAIN', target)
-    await expect(host.canSaveRecord('DOMAIN', { ...target, recordId: ['one'] })).resolves.toBe(false)
-    await expect(host.editRecord('DOMAIN', target)).resolves.toBeNull()
-    expect(openRecordEditor).not.toHaveBeenCalled()
+    const restore = withUserActivation(false)
+    try {
+      const canSaveRecord = vi.fn<NonNullable<GadgetUiSource['canSaveRecord']>>(async () => true)
+      const openRecordEditor = vi.fn<NonNullable<GadgetUiSource['openRecordEditor']>>(async () => null)
+      const listRecordActions = vi.fn<NonNullable<GadgetUiSource['listRecordActions']>>(async () => [RECORD_ACTION])
+      const openRecordAction = vi.fn<NonNullable<GadgetUiSource['openRecordAction']>>(async () => null)
+      const host = await renderHost(undefined,
+        { canSaveRecord, openRecordEditor, listRecordActions, openRecordAction })
+      await expect(host.canSaveRecord('DOMAIN', { ...RECORD_TARGET, actor: 'not trusted' })).resolves.toBe(true)
+      expect(canSaveRecord).toHaveBeenCalledExactlyOnceWith('DOMAIN', RECORD_TARGET)
+      await expect(host.canSaveRecord('DOMAIN', { ...RECORD_TARGET, recordId: ['one'] })).resolves.toBe(false)
+      await expect(host.listRecordActions('DOMAIN', RECORD_TARGET)).resolves.toEqual([RECORD_ACTION])
+      await expect(host.editRecord('DOMAIN', RECORD_TARGET)).resolves.toBeNull()
+      await expect(host.applyRecordAction('DOMAIN', RECORD_TARGET, 'complete')).resolves.toBeNull()
+      expect(openRecordEditor).not.toHaveBeenCalled()
+      expect(openRecordAction).not.toHaveBeenCalled()
+    } finally {
+      restore()
+    }
+  })
+
+  it('refuses every record write while the frame runs code a chat only proposed', async () => {
+    const restore = withUserActivation(true)
+    try {
+      const canSaveRecord = vi.fn<NonNullable<GadgetUiSource['canSaveRecord']>>(async () => true)
+      const openRecordEditor = vi.fn<NonNullable<GadgetUiSource['openRecordEditor']>>(
+        async () => fakeEditor(RECORD_FORM).stub)
+      const listRecordActions = vi.fn<NonNullable<GadgetUiSource['listRecordActions']>>(async () => [RECORD_ACTION])
+      const openRecordAction = vi.fn<NonNullable<GadgetUiSource['openRecordAction']>>(
+        async () => fakeInvoker(RECORD_ACTION).stub)
+      // chatId is what a preview of proposed, unaccepted code is rendered with. The bindings behind
+      // it are the accepted ones, so a write here would reach the real data.
+      const host = await renderHost(undefined,
+        { canSaveRecord, openRecordEditor, listRecordActions, openRecordAction }, 12)
+
+      await expect(host.canSaveRecord('DOMAIN', RECORD_TARGET)).resolves.toBe(false)
+      await expect(host.listRecordActions('DOMAIN', RECORD_TARGET)).resolves.toEqual([])
+      await expect(host.editRecord('DOMAIN', RECORD_TARGET)).resolves.toBeNull()
+      await expect(host.applyRecordAction('DOMAIN', RECORD_TARGET, 'complete')).resolves.toBeNull()
+      expect(canSaveRecord).not.toHaveBeenCalled()
+      expect(listRecordActions).not.toHaveBeenCalled()
+      expect(openRecordEditor).not.toHaveBeenCalled()
+      expect(openRecordAction).not.toHaveBeenCalled()
+      expect(container.querySelector('dialog')).toBeNull()
+    } finally {
+      restore()
+    }
+  })
+
+  it("submits only the fields the user changed, in the form's own types", async () => {
+    const restore = withUserActivation(true)
+    try {
+      const editor = fakeEditor(RECORD_FORM)
+      const host = await renderHost(undefined, { openRecordEditor: async () => editor.stub })
+      const opened = host.editRecord('DOMAIN', RECORD_TARGET)
+      await vi.waitFor(() => expect(container.querySelector('dialog')).not.toBeNull())
+      // The provider's title, not the gadget's.
+      expect(container.querySelector('h2')?.textContent).toBe('Ship the thing')
+      // Nothing changed yet, so there is nothing to save.
+      expect(button('Save').disabled).toBe(true)
+
+      await setField('Estimate', '5')
+      await setField('Done', 'true')
+      await setField('Status', 'closed')
+      // Clearing a nullable text field sends null, not "".
+      await click('Clear')
+      await act(async () => {
+        container.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      })
+
+      await expect(opened).resolves.toEqual({ recordId: 'one', revision: '8' })
+      expect(editor.save).toHaveBeenCalledExactlyOnceWith(
+        { estimate: 5, done: true, status: 'closed', notes: null })
+      // The receipt closes the dialog.
+      expect(container.querySelector('dialog')).toBeNull()
+    } finally {
+      restore()
+    }
+  })
+
+  it('deletes only after its own confirmation, and only when the provider allows it', async () => {
+    const restore = withUserActivation(true)
+    try {
+      const editor = fakeEditor(RECORD_FORM)
+      const host = await renderHost(undefined, { openRecordEditor: async () => editor.stub })
+      const opened = host.editRecord('DOMAIN', RECORD_TARGET)
+      await vi.waitFor(() => expect(container.querySelector('dialog')).not.toBeNull())
+
+      await click('Delete')
+      expect(editor.remove).not.toHaveBeenCalled()
+      await click('Keep')
+      expect(editor.remove).not.toHaveBeenCalled()
+      await click('Delete')
+      await click('Delete')
+      expect(editor.remove).toHaveBeenCalledOnce()
+      // A deletion returns no receipt, and the editor closes.
+      await expect(opened).resolves.toBeNull()
+    } finally {
+      restore()
+    }
+  })
+
+  it('offers no deletion for a form the provider did not mark deletable', async () => {
+    const restore = withUserActivation(true)
+    try {
+      const editor = fakeEditor({ ...RECORD_FORM, deletable: undefined })
+      const host = await renderHost(undefined, { openRecordEditor: async () => editor.stub })
+      void host.editRecord('DOMAIN', RECORD_TARGET)
+      await vi.waitFor(() => expect(container.querySelector('dialog')).not.toBeNull())
+      expect(() => button('Delete')).toThrow('No Delete button')
+    } finally {
+      restore()
+    }
+  })
+
+  it("confirms a provider action in the provider's own words before applying it", async () => {
+    const restore = withUserActivation(true)
+    try {
+      const invoker = fakeInvoker(RECORD_ACTION)
+      const openRecordAction = vi.fn<NonNullable<GadgetUiSource['openRecordAction']>>(
+        async () => invoker.stub)
+      const host = await renderHost(undefined, { openRecordAction })
+      const applied = host.applyRecordAction('DOMAIN', RECORD_TARGET, 'complete')
+      await vi.waitFor(() => expect(container.querySelector('dialog')).not.toBeNull())
+      expect(openRecordAction).toHaveBeenCalledExactlyOnceWith('DOMAIN', RECORD_TARGET, 'complete')
+      expect(container.textContent).toContain('Marks this task done in the company domain.')
+      expect(invoker.apply).not.toHaveBeenCalled()
+
+      await click('Mark done')
+      await expect(applied).resolves.toEqual({ recordId: 'one', revision: '8' })
+      expect(invoker.apply).toHaveBeenCalledOnce()
+    } finally {
+      restore()
+    }
+  })
+
+  it('declining a provider action applies nothing', async () => {
+    const restore = withUserActivation(true)
+    try {
+      const invoker = fakeInvoker(RECORD_ACTION)
+      const host = await renderHost(undefined, { openRecordAction: async () => invoker.stub })
+      const applied = host.applyRecordAction('DOMAIN', RECORD_TARGET, 'complete')
+      await vi.waitFor(() => expect(container.querySelector('dialog')).not.toBeNull())
+      await click('Cancel')
+      await expect(applied).resolves.toBeNull()
+      expect(invoker.apply).not.toHaveBeenCalled()
+    } finally {
+      restore()
+    }
+  })
+
+  it('refuses a second write request while one dialog is already open', async () => {
+    const restore = withUserActivation(true)
+    try {
+      const editor = fakeEditor(RECORD_FORM)
+      const openRecordEditor = vi.fn<NonNullable<GadgetUiSource['openRecordEditor']>>(
+        async () => editor.stub)
+      const host = await renderHost(undefined, { openRecordEditor })
+      const first = host.editRecord('DOMAIN', RECORD_TARGET)
+      await vi.waitFor(() => expect(container.querySelector('dialog')).not.toBeNull())
+      await expect(host.editRecord('DOMAIN', RECORD_TARGET)).resolves.toBeNull()
+      expect(openRecordEditor).toHaveBeenCalledOnce()
+      await click('Cancel')
+      await expect(first).resolves.toBeNull()
+    } finally {
+      restore()
+    }
+  })
+
+  it('surfaces a provider refusal and leaves the editor open to retry', async () => {
+    const restore = withUserActivation(true)
+    try {
+      const editor = fakeEditor(RECORD_FORM, {
+        save: async () => { throw new Error('This value is not available in the editor.') },
+      })
+      const host = await renderHost(undefined, { openRecordEditor: async () => editor.stub })
+      const opened = host.editRecord('DOMAIN', RECORD_TARGET)
+      await vi.waitFor(() => expect(container.querySelector('dialog')).not.toBeNull())
+      await setField('Estimate', '5')
+      await act(async () => {
+        container.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      })
+      expect(container.querySelector('[role="alert"]')?.textContent)
+        .toBe('This value is not available in the editor.')
+      expect(container.querySelector('dialog')).not.toBeNull()
+      await click('Cancel')
+      await expect(opened).resolves.toBeNull()
+    } finally {
+      restore()
+    }
+  })
+
+  it('refuses a number field the user left unparseable, without calling the provider', async () => {
+    const restore = withUserActivation(true)
+    try {
+      const editor = fakeEditor(RECORD_FORM)
+      const host = await renderHost(undefined, { openRecordEditor: async () => editor.stub })
+      void host.editRecord('DOMAIN', RECORD_TARGET)
+      await vi.waitFor(() => expect(container.querySelector('dialog')).not.toBeNull())
+      await setField('Estimate', '')
+      await act(async () => {
+        container.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      })
+      expect(editor.save).not.toHaveBeenCalled()
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe('Estimate must be a number.')
+    } finally {
+      restore()
+    }
   })
 
   it('hands openAgentChat() to the page with the token', async () => {

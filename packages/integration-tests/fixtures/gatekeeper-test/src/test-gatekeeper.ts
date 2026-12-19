@@ -31,7 +31,9 @@ import {
 import { runBranchHarness } from "@gadgets/gatekeeper-kit/testing";
 import type {
   AccountDescription, ActionDescription, ActionKind, AgentCatalog, ApplyActionsResult, ApprovalQueue,
-  BranchView, ConnectHandoff, Gatekeeper, GitCache, GatekeeperConnectCallback, GatekeeperUser, GatekeeperUserVerifier, HookController,
+  BranchView, ConnectHandoff, GadgetRecordAction, GadgetRecordActionRequest, GadgetRecordDelete,
+  GadgetRecordForm, GadgetRecordSave, GadgetRecordSaveReceipt, GadgetRecordTarget,
+  GadgetRecordValue, Gatekeeper, GitCache, GatekeeperConnectCallback, GatekeeperUser, GatekeeperUserVerifier, HookController,
   HookInitiator, HookTargetMetadata, ObservationAuthorizer, ResourceDescription,
   ResourceConfiguratorFrame, SupportedResource, VendorDescription,
 } from "@gadgets/workshop-shared/gatekeeper";
@@ -140,6 +142,20 @@ function newAccountLabel(): string {
   return `test-${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}@${VENDOR_HOST}`;
 }
 
+/** One committed direct Gadget record write, as the test gatekeeper saw it. */
+export type GadgetWrite = {
+  resourceUrl: string;
+  /** The account the Workshop said was asking, from its own verifier. */
+  actor: string;
+  /** The gadget the Workshop said the user was looking at. */
+  gadget: string;
+  requestId: string;
+  kind: "save" | "delete" | "action";
+  recordId?: string;
+  fields?: Record<string, GadgetRecordValue>;
+  actionId?: string;
+};
+
 @validateRpc()
 export class TestControl extends DurableObject<Cloudflare.Env> {
   setVerifyOutcome(
@@ -187,6 +203,30 @@ export class TestControl extends DurableObject<Cloudflare.Env> {
   getObserverEvents(resourceUrl: string): ObserverEvent[] {
     return (this.ctx.storage.kv.get<ObserverEvent[]>("observer-events") ?? [])
         .filter(e => e.resourceUrl === resourceUrl);
+  }
+
+  /**
+   * Every direct Gadget record write this vendor committed, in order, with the actor and gadget the
+   * Workshop named. A test reads it back to prove WHO the provider was asked to write as.
+   */
+  recordGadgetWrite(write: GadgetWrite): void {
+    const writes = this.ctx.storage.kv.get<GadgetWrite[]>("gadget-writes") ?? [];
+    writes.push(write);
+    this.ctx.storage.kv.put("gadget-writes", writes);
+  }
+
+  getGadgetWrites(resourceUrl: string): GadgetWrite[] {
+    return (this.ctx.storage.kv.get<GadgetWrite[]>("gadget-writes") ?? [])
+        .filter(write => write.resourceUrl === resourceUrl);
+  }
+
+  /** Refuse direct record access for one account, as a provider whose grant does not cover it. */
+  setGadgetRecordAccess(label: string, allowed: boolean): void {
+    this.ctx.storage.kv.put(`gadget-record-access:${label}`, allowed);
+  }
+
+  gadgetRecordAccess(label: string): boolean {
+    return this.ctx.storage.kv.get<boolean>(`gadget-record-access:${label}`) ?? true;
   }
 
   recordAmbientVerification(label: string): void {
@@ -1198,6 +1238,7 @@ export class TestGatekeeper
       tsType: "TestThing",
       hasGadgetUi: true,
       hasActionCard: true,
+      hasGadgetRecordEditor: true,
     };
   }
 
@@ -1216,6 +1257,142 @@ export class TestGatekeeper
       { path: "ui/text.js", code: `export const text = "test UI";\n` },
       { path: "unused.js", code: `export {};\n` },
     ];
+  }
+
+  // -------------------------------------------------------------------------
+  // Direct Gadget record access. One record per binding, named "one", so a test can read, write and
+  // delete it. Every method below resolves the asking account from the verifier the Workshop
+  // supplied -- never from this facet's own connected account -- and consults the control state for
+  // that account, the way a real provider consults its grants.
+
+  #recordState(): { fields: Record<string, GadgetRecordValue>; revision: number; deleted?: true } {
+    return this.ctx.storage.kv.get<{
+      fields: Record<string, GadgetRecordValue>; revision: number; deleted?: true;
+    }>("record:one") ?? { fields: { title: "Thing one", size: 3, done: false, status: "open" }, revision: 1 };
+  }
+
+  async #actor(user: Fetcher<TestVerifierApi>): Promise<string | null> {
+    const label = await user.identify();
+    return (await control(this.ctx.exports).gadgetRecordAccess(label)) ? label : null;
+  }
+
+  // The provider's own view of the target: anything else is not this fixture's record.
+  #known(target: GadgetRecordTarget): boolean {
+    return target.collection === "things" && target.type === "thing"
+        && (target.recordId === undefined || target.recordId === "one");
+  }
+
+  async canSaveGadgetRecord(user: Fetcher<TestVerifierApi>, _gadget: string,
+      target: GadgetRecordTarget): Promise<boolean> {
+    if (!this.#known(target)) return false;
+    return (await this.#actor(user)) !== null && !this.#recordState().deleted;
+  }
+
+  async getGadgetRecordForm(user: Fetcher<TestVerifierApi>, _gadget: string,
+      target: GadgetRecordTarget): Promise<GadgetRecordForm | null> {
+    if (!this.#known(target) || (await this.#actor(user)) === null) return null;
+    const state = this.#recordState();
+    if (state.deleted) return null;
+    const creating = target.recordId === undefined;
+    return {
+      title: creating ? "New thing" : `Thing ${target.recordId}`,
+      revision: creating ? null : String(state.revision),
+      ...(creating ? {} : { deletable: true as const }),
+      fields: [
+        { name: "title", label: "Title", kind: "text", value: state.fields.title ?? null },
+        { name: "note", label: "Note", kind: "text", value: state.fields.note ?? null, nullable: true },
+        { name: "size", label: "Size", kind: "number", value: state.fields.size ?? null },
+        { name: "done", label: "Done", kind: "boolean", value: state.fields.done ?? null },
+        { name: "status", label: "Status", kind: "select", value: state.fields.status ?? null,
+          options: [{ value: "open", label: "Open" }, { value: "closed", label: "Closed" }] },
+      ],
+    };
+  }
+
+  async saveGadgetRecord(user: Fetcher<TestVerifierApi>, gadget: string, save: GadgetRecordSave)
+      : Promise<GadgetRecordSaveReceipt> {
+    const actor = await this.#actor(user);
+    if (actor === null || !this.#known(save.target)) throw new Error("This account cannot write here.");
+    // A replay of a committed request ID returns its receipt only for the identical write; the
+    // Workshop mints a new ID whenever the values change, so a differing one is a replay attempt.
+    const replayed = this.#replay(save.requestId);
+    if (replayed) {
+      if (JSON.stringify(replayed.fields ?? {}) !== JSON.stringify(save.fields)) {
+        throw new Error("This request was already committed with other values.");
+      }
+      return { recordId: "one", revision: String(this.#recordState().revision) };
+    }
+    const state = this.#recordState();
+    if (state.deleted) throw new Error("This record was deleted.");
+    if (save.expectedRevision !== null && save.expectedRevision !== String(state.revision)) {
+      throw new Error("This record changed. Reopen the editor.");
+    }
+    const fields = { ...state.fields };
+    for (const [name, value] of Object.entries(save.fields)) {
+      if (value === null) delete fields[name]; else fields[name] = value;
+    }
+    const revision = state.revision + 1;
+    this.ctx.storage.kv.put("record:one", { fields, revision });
+    await this.#commit({ resourceUrl: this.ctx.props.resourceUrl, actor, gadget,
+      requestId: save.requestId, kind: "save", recordId: "one", fields: save.fields });
+    return { recordId: "one", revision: String(revision) };
+  }
+
+  async deleteGadgetRecord(user: Fetcher<TestVerifierApi>, gadget: string,
+      request: GadgetRecordDelete): Promise<void> {
+    const actor = await this.#actor(user);
+    if (actor === null || !this.#known(request.target)) throw new Error("This account cannot write here.");
+    if (this.#replay(request.requestId)) return;
+    const state = this.#recordState();
+    if (state.deleted) return;
+    if (request.expectedRevision !== String(state.revision)) {
+      throw new Error("This record changed. Reopen the editor.");
+    }
+    this.ctx.storage.kv.put("record:one", { ...state, revision: state.revision + 1, deleted: true });
+    await this.#commit({ resourceUrl: this.ctx.props.resourceUrl, actor, gadget,
+      requestId: request.requestId, kind: "delete", recordId: "one" });
+  }
+
+  async getGadgetRecordActions(user: Fetcher<TestVerifierApi>, _gadget: string,
+      target: GadgetRecordTarget): Promise<GadgetRecordAction[]> {
+    if (!this.#known(target) || target.recordId === undefined) return [];
+    if ((await this.#actor(user)) === null) return [];
+    const state = this.#recordState();
+    if (state.deleted || state.fields.done === true) return [];
+    return [{ id: "complete", label: "Mark done", confirm: "Marks this thing done." }];
+  }
+
+  async applyGadgetRecordAction(user: Fetcher<TestVerifierApi>, gadget: string,
+      request: GadgetRecordActionRequest): Promise<GadgetRecordSaveReceipt> {
+    const actor = await this.#actor(user);
+    if (actor === null) throw new Error("This account cannot write here.");
+    // Never trust the forwarded ID: only an action offered right now, for this exact actor and
+    // target, may be applied.
+    const offered = await this.getGadgetRecordActions(user, gadget, request.target);
+    if (!offered.some(action => action.id === request.actionId)) {
+      throw new Error("That change is not available.");
+    }
+    const replayed = this.#replay(request.requestId);
+    const state = this.#recordState();
+    if (replayed) return { recordId: "one", revision: String(state.revision) };
+    if (request.expectedRevision !== null && request.expectedRevision !== String(state.revision)) {
+      throw new Error("This record changed. Try again.");
+    }
+    const revision = state.revision + 1;
+    this.ctx.storage.kv.put("record:one", { fields: { ...state.fields, done: true }, revision });
+    await this.#commit({ resourceUrl: this.ctx.props.resourceUrl, actor, gadget,
+      requestId: request.requestId, kind: "action", recordId: "one", actionId: request.actionId });
+    return { recordId: "one", revision: String(revision) };
+  }
+
+  /** The write this request ID already committed, if any: idempotency, per this facet. */
+  #replay(requestId: string): GadgetWrite | undefined {
+    return this.ctx.storage.kv.get<GadgetWrite>(`request:${requestId}`);
+  }
+
+  #commit(write: GadgetWrite): Promise<void> {
+    this.ctx.storage.kv.put(`request:${write.requestId}`, write);
+    return control(this.ctx.exports).recordGadgetWrite(write);
   }
 
   /** Admits each observer whose verifier reports none of `subresources` denied. */
@@ -1535,6 +1712,26 @@ export default {
         return badRequest("`resourceUrl` must be a non-empty string");
       }
       return Response.json({ events: await control(ctx.exports).getObserverEvents(resourceUrl) });
+    }
+
+    // Refuse or restore this account's direct Gadget record access, as a grant would.
+    // Body: {"label": "...", "allowed": false}
+    if (url.pathname === "/control/gadget-record-access" && req.method === "POST") {
+      const { label, allowed } = body as Record<string, unknown>;
+      if (!isNonEmptyString(label)) return badRequest("`label` must be a non-empty string");
+      if (typeof allowed !== "boolean") return badRequest("`allowed` must be a boolean");
+      await control(ctx.exports).setGadgetRecordAccess(label, allowed);
+      return new Response(null, { status: 204 });
+    }
+
+    // Read back the direct record writes one binding committed, in order.
+    // Body: {"resourceUrl": "..."} -> {"writes": [...]}
+    if (url.pathname === "/control/gadget-writes" && req.method === "POST") {
+      const { resourceUrl } = body as Record<string, unknown>;
+      if (!isNonEmptyString(resourceUrl)) {
+        return badRequest("`resourceUrl` must be a non-empty string");
+      }
+      return Response.json({ writes: await control(ctx.exports).getGadgetWrites(resourceUrl) });
     }
 
     if (url.pathname === "/control/ambient-verification-count" && req.method === "POST") {

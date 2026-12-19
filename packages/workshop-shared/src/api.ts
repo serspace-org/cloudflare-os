@@ -26,7 +26,7 @@
 import { RpcCompatible, RpcStub, RpcTarget } from "capnweb";
 import { AccountDescription, ActionKind, ActionDescription, AgentCatalog, AvatarImage, GatekeeperUiFrame, GatekeeperUserSelection, ObservationDescription, ResourceDescription, ResourceConfiguratorFrame, SupportedResource, VendorDescription, HookDescription } from "./gatekeeper.js";
 import type { BytesRef, CodeChange } from "./code-change.js";
-import type { GadgetRecordForm, GadgetRecordSaveReceipt, GadgetRecordTarget, GitOid } from "./gatekeeper.js";
+import type { GadgetRecordAction, GadgetRecordForm, GadgetRecordSaveReceipt, GadgetRecordTarget, GadgetRecordValue, GitOid } from "./gatekeeper.js";
 import type { UiFeatureFlags } from "./feature-flags.js";
 import type { GadgetFocus, UiModule } from "./gadget-ui.js";
 
@@ -6015,11 +6015,37 @@ export type UiBundle = {
  * user was looking at. It can also ask the host to show the chat of an agent the gadget spawned.
  */
 export interface GadgetHost {
-  /** Returns a UI hint for an accepted connection. Returns false outside an authenticated editor. */
+  /**
+   * Returns a UI hint for an accepted connection: whether the signed-in user could save this
+   * record through `binding` right now. Returns false outside an authenticated editor, in a
+   * snapshot, and while the frame is running code a chat has only proposed. Never a permission:
+   * the save itself authorizes again.
+   */
   canSaveRecord?(binding: string, target: GadgetRecordTarget): Promise<boolean>;
 
-  /** Opens the single Workshop editor. Only its Save button can commit through the editor stub. */
+  /**
+   * Asks the Workshop to open its own record editor, and resolves once the user closes it: with
+   * the receipt if they saved, and null otherwise. The Gadget never receives the editor, cannot
+   * choose what it shows, and cannot submit it -- only the user's own click on the trusted dialog
+   * commits. Requires transient user activation, so a Gadget cannot open one unprompted.
+   */
   editRecord?(binding: string, target: GadgetRecordTarget): Promise<GadgetRecordSaveReceipt | null>;
+
+  /**
+   * The provider-defined actions the signed-in user could apply to this record right now, for the
+   * Gadget's own controls to render. A UI hint, like canSaveRecord(): empty outside an
+   * authenticated editor, in a snapshot, and for proposed code.
+   */
+  listRecordActions?(binding: string, target: GadgetRecordTarget): Promise<GadgetRecordAction[]>;
+
+  /**
+   * Asks the Workshop to confirm one of those actions with the user, in the provider's own words,
+   * and to commit it if they accept. Resolves with the receipt, or null if they declined. The
+   * Gadget names an action the provider offered; it never names a field or a value, and never sees
+   * a capability that writes. Requires transient user activation.
+   */
+  applyRecordAction?(binding: string, target: GadgetRecordTarget,
+                     actionId: string): Promise<GadgetRecordSaveReceipt | null>;
 
   /**
    * Reports the spot the user is focused on, replacing the previous report. Null means nothing
@@ -6053,12 +6079,33 @@ export interface GadgetHost {
   openAgentChat(chatToken: string): Promise<void>;
 }
 
-/** An editor tied to one authenticated user, binding and record. Held only by Workshop. */
+/**
+ * An editor tied to one authenticated user, binding and record. Held only by Workshop: it is never
+ * forwarded to a Gadget, whose code is untrusted and may be an agent's unaccepted proposal.
+ */
 export interface GadgetRecordEditor extends RpcTarget {
   /** The provider's trusted description of the available changes. */
   getForm(): GadgetRecordForm;
-  /** Saves the edited values after a live check of the connection and provider permissions. */
-  save(fields: Record<string, string | null>): Promise<GadgetRecordSaveReceipt>;
+  /**
+   * Saves the edited values after re-resolving the binding and the user's own account and a live
+   * check of provider permissions. Only the fields the user changed, checked against the form's
+   * own kinds and options first. Retrying the same values repeats one request; changing them mints
+   * a new one, so a provider that replays by request ID cannot commit values twice.
+   */
+  save(fields: Record<string, GadgetRecordValue>): Promise<GadgetRecordSaveReceipt>;
+  /** Deletes the record, if the form reported it deletable. Same live rechecks as save(). */
+  delete(): Promise<void>;
+}
+
+/**
+ * One provider-defined record action the user is being asked to confirm. Held only by Workshop,
+ * for the same reason as GadgetRecordEditor.
+ */
+export interface GadgetRecordActionInvoker extends RpcTarget {
+  /** The provider's trusted description of exactly what applying this action does. */
+  describe(): GadgetRecordAction;
+  /** Commits the action after the same live rechecks as GadgetRecordEditor.save(). */
+  apply(): Promise<GadgetRecordSaveReceipt>;
 }
 
 /**
@@ -10140,6 +10187,16 @@ export interface GadgetClient extends WorkpieceClient {
 
   /** Opens an authenticated editor for an accepted binding. Never forward its stub to a Gadget. */
   openRecordEditor(binding: string, target: GadgetRecordTarget): Promise<GadgetRecordEditor | null>;
+
+  /** The provider-defined actions the signed-in user may apply to this target, or [] for none. */
+  listRecordActions(binding: string, target: GadgetRecordTarget): Promise<GadgetRecordAction[]>;
+
+  /**
+   * Opens one authenticated action invoker for an accepted binding, so the Workshop can confirm it
+   * and commit. Null when the action is not currently offered. Never forward its stub to a Gadget.
+   */
+  openRecordAction(binding: string, target: GadgetRecordTarget,
+                   actionId: string): Promise<GadgetRecordActionInvoker | null>;
 
   /**
    * Lists the Gadget's supported file export formats. If `chatId` is specified,
